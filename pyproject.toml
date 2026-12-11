@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shotlist-maker"
+version = "1.0.0"
+description = "Background music-video shot list maker for Jason Moon's songs, using the Claude API."
+requires-python = ">=3.11"
+dependencies = ["anthropic>=2.20", "python-docx>=1.1", "mutagen>=1.47"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+shotlist = "shotlist_maker.cli:main"
+
+[tool.setuptools]
+packages = ["shotlist_maker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

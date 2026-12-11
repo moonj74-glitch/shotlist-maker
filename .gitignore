@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.env
+*.env
+config.toml
+usage.jsonl
+*.log
+.run.lock
+Shot Lists/
+Sync Pitch Kit/

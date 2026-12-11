@@ -1,0 +1,118 @@
+# Shot List Maker
+
+Writes a timed, scene-by-scene music-video shot list from a song's lyrics, using the Claude API
+(your monthly API credits). Each shot list fits the illustrated-cut pipeline: still images with
+ready-to-paste image prompts, a few start/end-frame **hero motion** shots (Kling or Dreamina), and
+**lip sync** shots (Dreamina AI Avatar) with the exact lyric line.
+
+It runs from the command line with no windows, so Windows Task Scheduler can run it in the
+background. It never opens a browser and never touches your desktop.
+
+## What you get, per song
+
+In `<output folder>\<Song Title>\`:
+
+- `<Song Title> - Shot List.docx` (landscape Word table: shot, time, kind, what we see, prompts)
+- `<Song Title> - Shot List.md` (same thing as plain text)
+- `<Song Title> - Shot List.json` (raw data, for GPT or other tools)
+
+Nothing is overwritten. Running a song again with `--force` writes `... Shot List v2.docx`.
+
+The shot list also flags timing gaps and overlaps, hero shots longer than 10 seconds, and anything an
+image or video model is likely to refuse (main-subject toy minifigures, military content).
+
+## One-time setup on Windows
+
+1. Install Python 3.11 or newer from python.org (tick "Add python.exe to PATH").
+2. Get the code and install it (in a terminal, in the folder you keep programs in):
+
+   ```
+   git clone https://github.com/moonj74-glitch/shotlist-maker.git
+   cd shotlist-maker
+   py -m pip install .
+   ```
+
+3. Give it your API key once, in your own terminal (don't paste the key into any chat):
+
+   ```
+   setx ANTHROPIC_API_KEY "sk-ant-...your key..."
+   ```
+
+   Close and reopen the terminal afterwards. (Or run `ant auth login` if you use the Anthropic CLI.)
+
+4. Optional: copy `config.example.toml` to `C:\Users\jason\.claude-credit-tools\config.toml` and set
+   your folders and caps. The sync pitch kit reads the same file.
+
+## Running it
+
+Try a dry run first. It shows what would run and the most it could cost, and sends nothing:
+
+```
+shotlist make --folder "C:\Users\jason\Dropbox\AAA - Music Videos\Songs to Storyboard" --dry-run
+```
+
+Do every song in a folder (songs already done are skipped):
+
+```
+shotlist make --folder "C:\Users\jason\Dropbox\AAA - Music Videos\Songs to Storyboard" --out "C:\Users\jason\Dropbox\AAA - Music Videos\CLAUDE WORK\Shot Lists"
+```
+
+In the folder, each song is a lyrics file (`.txt`, `.docx`, `.md`, or a timed `.lrc`). Put the audio
+next to it with the same name (`Song.mp3`, `.wav`, `.m4a`, `.flac`) and the exact length is read from
+it. Put notes in `Song.notes.txt` (style, story idea, characters, what to avoid).
+
+One song with options:
+
+```
+shotlist make "Death Comes Knocking.txt" --audio "Death Comes Knocking.mp3" --style "paper theatre" --notes "Death is a polite old neighbor, not scary"
+```
+
+See this month's API spend (both programs):
+
+```
+shotlist usage
+```
+
+All options: `shotlist make --help`.
+
+## Spending limits
+
+- `--max-usd` (default $5.00): the most one run may spend.
+- `--monthly-cap` (default $150.00): stops when this month's spend in the shared usage log would pass it.
+  The log counts both this program and the sync pitch kit.
+- Before every call it works out the most that call could cost and skips it if a cap would be passed,
+  so a run never goes over. After every call it logs the real tokens and cost to
+  `C:\Users\jason\.claude-credit-tools\usage.jsonl`.
+- Default model is Claude Opus 5.5 (`claude-opus-5-5`) at effort `high`. A typical song costs well
+  under a dollar. Raise `--effort xhigh` for richer lists; it uses more credits.
+- If Claude declines a song, the API retries it on its default fallback model (`--no-fallbacks` turns
+  that off). A song that is still declined is logged and skipped.
+
+## Running it in the background (Task Scheduler)
+
+`pythonw` runs Python with no window at all. Find it with `where pythonw`, then create a weekly task
+(one line, in a normal terminal):
+
+```
+schtasks /Create /TN "Shot List Maker" /SC WEEKLY /D SUN /ST 02:00 /TR "\"C:\Path\To\pythonw.exe\" -m shotlist_maker make --folder \"C:\Users\jason\Dropbox\AAA - Music Videos\Songs to Storyboard\" --out \"C:\Users\jason\Dropbox\AAA - Music Videos\CLAUDE WORK\Shot Lists\""
+```
+
+Or in Task Scheduler: Create Task, Actions, New: Program = the `pythonw.exe` path, Arguments =
+`-m shotlist_maker make --folder "..." --out "..."`. Under General you can choose "Run whether user is
+logged on or not". Each run writes `shotlist-run.log` in the output folder. Two runs can't work the same
+folder at once.
+
+## Changing the pipeline
+
+The pipeline rules Claude follows are in `shotlist_maker/pipeline.py` (`DEFAULT_PIPELINE`). To change
+them without editing code, write your own text file and pass `--pipeline-file`, or set `pipeline_file`
+in the config.
+
+## Tests
+
+```
+py -m pip install .[test]
+py -m pytest
+```
+
+The tests use a fake Claude client, so they spend nothing and run anywhere.
