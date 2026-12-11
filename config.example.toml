@@ -1,6 +1,6 @@
 # Copy this to C:\Users\<you>\.claude-credit-tools\config.toml and edit.
 # Both programs read the same file and write the same usage log, so the monthly cap covers both.
-# Never put your API key in this file. Set ANTHROPIC_API_KEY in Windows instead (see README).
+# Never put your API key in this file. Set BACKGROUND_ANTHROPIC_API_KEY in Windows instead (see README).
 
 [common]
 model = "claude-opus-5-5"        # current default Opus model

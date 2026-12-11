@@ -196,3 +196,19 @@ def test_schema_is_strict():
             walk(node["items"])
 
     walk(SCHEMA)
+
+
+def test_key_comes_only_from_background_variable(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-be-used")
+    monkeypatch.delenv("BACKGROUND_ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(cc.MissingKeyError):
+        cc.make_client()
+    monkeypatch.setenv("BACKGROUND_ANTHROPIC_API_KEY", "sk-background")
+    assert cc.make_client().api_key == "sk-background"
+
+
+def test_missing_key_stops_cleanly_without_spending(tmp_path, home, monkeypatch):
+    monkeypatch.delenv("BACKGROUND_ANTHROPIC_API_KEY", raising=False)
+    rc = cli.main(["make", "--folder", str(songs_folder(tmp_path, 1)), "--out", str(tmp_path / "out")])
+    assert rc == 2
+    assert not (home / "usage.jsonl").exists() or (home / "usage.jsonl").read_text() == ""

@@ -173,7 +173,11 @@ def cmd_make(args: argparse.Namespace) -> int:
 
     budget = cc.Budget(per_run, monthly, usage_log)
     settings = cc.CallSettings(model=model, effort=effort, fallbacks=not args.no_fallbacks)
-    client = cc.make_client()
+    try:
+        client = cc.make_client()
+    except cc.MissingKeyError as e:
+        log.error(str(e))
+        return 2
     failures = 0
     with cc.RunLock(out_dir):
         for s in todo:

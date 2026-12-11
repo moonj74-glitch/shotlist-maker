@@ -222,11 +222,25 @@ class CallSettings:
     fallbacks: bool = True
 
 
+KEY_ENV = "BACKGROUND_ANTHROPIC_API_KEY"
+
+
+class MissingKeyError(Exception):
+    pass
+
+
 def make_client():
     import anthropic
 
-    # Credentials come from ANTHROPIC_API_KEY (or an `ant auth login` profile). Never from a file in the repo.
-    return anthropic.Anthropic(max_retries=4, timeout=900.0)
+    # The key comes only from BACKGROUND_ANTHROPIC_API_KEY, never from a file in the repo.
+    # It deliberately does NOT use ANTHROPIC_API_KEY: a system-wide ANTHROPIC_API_KEY would make
+    # Claude Code on the same PC bill API credits instead of the Claude plan.
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        raise MissingKeyError(
+            f"{KEY_ENV} is not set. Run:  setx {KEY_ENV} \"your-key\"  in your own terminal, then open a new one."
+        )
+    return anthropic.Anthropic(api_key=key, max_retries=4, timeout=900.0)
 
 
 def generate_json(

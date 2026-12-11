@@ -35,10 +35,13 @@ image or video model is likely to refuse (main-subject toy minifigures, military
 3. Give it your API key once, in your own terminal (don't paste the key into any chat):
 
    ```
-   setx ANTHROPIC_API_KEY "sk-ant-...your key..."
+   setx BACKGROUND_ANTHROPIC_API_KEY "sk-ant-...your key..."
    ```
 
-   Close and reopen the terminal afterwards. (Or run `ant auth login` if you use the Anthropic CLI.)
+   Use this exact name, `BACKGROUND_ANTHROPIC_API_KEY`. Don't set `ANTHROPIC_API_KEY` system-wide:
+   Claude Code on the same PC would then bill your API credits instead of your Claude plan.
+
+   Close and reopen the terminal afterwards.
 
 4. Optional: copy `config.example.toml` to `C:\Users\jason\.claude-credit-tools\config.toml` and set
    your folders and caps. The sync pitch kit reads the same file.
