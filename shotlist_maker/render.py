@@ -32,6 +32,8 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
             continue
         if end <= start:
             warnings.append(f"{label}: ends at or before it starts ({shot['start']} to {shot['end']}).")
+        elif end - start < 1.0:
+            warnings.append(f"{label}: runs only {end - start:.1f}s; too short to cut (stills are 2-6s).")
         if prev_end is not None:
             if start > prev_end + 0.5:
                 warnings.append(f"{label}: gap of {start - prev_end:.0f}s before it.")
