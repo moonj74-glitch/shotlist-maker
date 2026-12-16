@@ -17,7 +17,7 @@ from typing import Optional
 from . import __version__
 from . import creditcore as cc
 from .pipeline import DEFAULT_PIPELINE, SCHEMA, SYSTEM_PROMPT, build_user_prompt
-from .render import all_shots, check_timing, counts, to_docx, to_markdown
+from .render import all_shots, check_content, check_timing, counts, to_docx, to_markdown
 
 PROGRAM = "shotlist-maker"
 log = logging.getLogger(PROGRAM)
@@ -105,7 +105,7 @@ def already_done(out_dir: Path, title: str) -> bool:
     return folder.is_dir() and any(folder.glob(f"{cc.safe_name(title)} - Shot List*.json"))
 
 
-def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> list[Path]:
+def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[list[Path], list[str]]:
     folder = out_dir / cc.safe_name(song["title"])
     folder.mkdir(parents=True, exist_ok=True)
     stem = f"{cc.safe_name(song['title'])} - Shot List"
@@ -117,13 +117,13 @@ def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> list[Pat
         "model": model,
         "duration_text": song["duration"] or "estimated (no audio given)",
     }
-    warnings = check_timing(data, song.get("duration_seconds"))
+    warnings = check_timing(data, song.get("duration_seconds")) + check_content(data, song.get("lyrics"))
     json_path.write_text(json.dumps({"meta": meta, "warnings": warnings, "shot_list": data}, indent=2, ensure_ascii=False), encoding="utf-8")
     md_path = base.with_name(base.name + ".md")
     md_path.write_text(to_markdown(data, meta, warnings), encoding="utf-8")
     docx_path = base.with_name(base.name + ".docx")
     to_docx(data, meta, warnings, docx_path)
-    return [docx_path, md_path, json_path]
+    return [docx_path, md_path, json_path], warnings
 
 
 def cmd_make(args: argparse.Namespace) -> int:
@@ -147,6 +147,14 @@ def cmd_make(args: argparse.Namespace) -> int:
         pipeline_text = cc.read_text_any(Path(pipeline_file))
     system = SYSTEM_PROMPT.format(pipeline=pipeline_text)
 
+    report: dict = {"program": PROGRAM, "dry_run": bool(args.dry_run), "model": model, "songs": []}
+
+    def finish(rc: int) -> int:
+        if args.json:
+            report["exit_code"] = rc
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        return rc
+
     paths = collect_inputs(args)
     single = len(paths) == 1 and not args.folder
     songs = [load_song(p, args, single) for p in paths]
@@ -154,6 +162,7 @@ def cmd_make(args: argparse.Namespace) -> int:
     skipped = len(songs) - len(todo)
     if args.max_songs:
         todo = todo[: args.max_songs]
+    report["already_done"] = skipped
     log.info("shotlist-maker %s: %d song(s) to do, %d already done, model %s, effort %s", __version__, len(todo), skipped, model, effort)
 
     if args.dry_run:
@@ -162,14 +171,16 @@ def cmd_make(args: argparse.Namespace) -> int:
         for s in todo:
             est = cc.worst_case_cost(model, system + build_user_prompt(s) + json.dumps(SCHEMA), args.max_tokens)
             total += est
+            report["songs"].append({"title": s["title"], "status": "planned", "max_usd": round(est, 4)})
             log.info("[dry run] %s: up to $%.2f (length %s)", s["title"], est, s["duration"] or "estimate")
         log.info("[dry run] Up to $%.2f for %d song(s). Month so far: $%.2f of $%.2f cap. Per-run cap $%.2f. Nothing was sent.",
                  total, len(todo), budget.month_spent(), monthly, per_run)
-        return 0
+        report.update(max_usd_total=round(total, 4), month_usd=round(budget.month_spent(), 6), monthly_cap_usd=monthly)
+        return finish(0)
 
     if not todo:
         log.info("Nothing new to do.")
-        return 0
+        return finish(0)
 
     budget = cc.Budget(per_run, monthly, usage_log)
     settings = cc.CallSettings(model=model, effort=effort, fallbacks=not args.no_fallbacks)
@@ -177,7 +188,8 @@ def cmd_make(args: argparse.Namespace) -> int:
         client = cc.make_client()
     except cc.MissingKeyError as e:
         log.error(str(e))
-        return 2
+        report["error"] = str(e)
+        return finish(2)
     failures = 0
     with cc.RunLock(out_dir):
         for s in todo:
@@ -188,22 +200,29 @@ def cmd_make(args: argparse.Namespace) -> int:
                 )
             except cc.BudgetExceeded as exc:
                 log.warning("%s", exc)
+                report["songs"].append({"title": s["title"], "status": "held", "error": str(exc)})
                 break
             except cc.ClaudeCallError as exc:
                 log.error("%s", exc)
+                report["songs"].append({"title": s["title"], "status": "failed", "error": str(exc)})
                 failures += 1
                 continue
             except Exception as exc:  # API or network trouble: stop cleanly, keep what's done
+                report["songs"].append({"title": s["title"], "status": "failed", "error": str(exc)})
                 if _fatal(exc):
                     log.error("Stopping: %s", exc)
-                    return 2
+                    return finish(2)
                 log.error("%s failed: %s", s["title"], exc)
                 failures += 1
                 continue
-            for p in write_outputs(data, s, out_dir, model):
+            paths_written, warnings = write_outputs(data, s, out_dir, model)
+            for p in paths_written:
                 log.info("Wrote %s", p)
+            report["songs"].append({"title": s["title"], "status": "written",
+                                    "files": [str(p) for p in paths_written], "warnings": warnings})
+    report.update(spent_usd=round(budget.spent_this_run, 6), month_usd=round(budget.month_spent(), 6), monthly_cap_usd=monthly)
     log.info("Done. This run spent $%.2f; this month $%.2f of the $%.2f cap.", budget.spent_this_run, budget.month_spent(), monthly)
-    return 1 if failures else 0
+    return finish(1 if failures else 0)
 
 
 def _fatal(exc: Exception) -> bool:
@@ -226,7 +245,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     duration_text = meta.get("duration_text") or ""
     if duration_text and duration_text != "estimated (no audio given)":
         duration = cc.parse_time(duration_text)
-    warnings = check_timing(data, duration)
+    warnings = check_timing(data, duration) + check_content(data)
     result = {
         "file": str(path),
         "song_title": data.get("song_title") or meta.get("title"),
@@ -303,6 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     mk.add_argument("--force", action="store_true", help="Redo songs already done (writes a v2, never overwrites).")
     mk.add_argument("--no-fallbacks", action="store_true", help="Don't let the API retry on a fallback model if Claude declines.")
     mk.add_argument("--dry-run", action="store_true", help="Show what would run and the most it could cost; send nothing.")
+    mk.add_argument("--json", action="store_true", help="Print a machine-readable summary (files, warnings, spend) for scripts and AI agents.")
     mk.add_argument("--config", help="Config file (default ~/.claude-credit-tools/config.toml).")
     mk.add_argument("--log-file", help="Log file (default <out>/shotlist-run.log).")
     mk.add_argument("-v", "--verbose", action="store_true")

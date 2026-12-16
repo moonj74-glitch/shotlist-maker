@@ -26,7 +26,7 @@ SAMPLE = {
     "sections": [
         {"section": "Verse 1", "start": "0:00", "end": "0:10", "lyrics": "line one\nline two",
          "shots": [shot(1, "0:00", "0:05"), shot(2, "0:05", "0:10", "hero_motion")]},
-        {"section": "Chorus", "start": "0:10", "end": "0:20", "lyrics": "chorus",
+        {"section": "Chorus", "start": "0:10", "end": "0:20", "lyrics": "Death comes knocking, knocking",
          "shots": [shot(3, "0:10", "0:20", "lip_sync")]},
     ],
     "production_notes": ["Keep the jacket the same."],
@@ -243,3 +243,77 @@ def test_usage_json_is_machine_readable(home, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["calls"] == 1 and payload["total_usd"] == 1.25
     assert payload["by_program"]["shotlist-maker"]["output_tokens"] == 20
+
+
+def test_content_checks_flag_lyric_drift_missing_frames_and_numbering():
+    assert render.check_content(SAMPLE) == []
+    # punctuation, case and curly apostrophes don't count as drift
+    data = json.loads(json.dumps(SAMPLE))
+    data["sections"][1]["lyrics"] = "Don’t let death come knocking"
+    data["sections"][1]["shots"][0]["lyric_line"] = "don't let DEATH come knocking!"
+    assert render.check_content(data) == []
+    data["sections"][1]["shots"][0]["lyric_line"] = "Don't let death come calling"
+    data["sections"][0]["shots"][1]["end_frame_prompt"] = ""
+    data["sections"][1]["shots"][0]["shot"] = 1  # restarted count
+    w = render.check_content(data)
+    assert any("Shot 1: lip-sync line" in x and "not word for word" in x for x in w)
+    assert any("Shot 2: hero motion shot has no end frame prompt" in x for x in w)
+    assert any("Shot numbers" in x for x in w)
+    # the source lyrics win over the model's copy when they are known
+    assert any("not word for word" in x for x in render.check_content(SAMPLE, lyrics="Some other song"))
+
+
+def test_make_json_prints_one_machine_readable_summary(tmp_path, home, monkeypatch, capsys):
+    bad = json.loads(json.dumps(SAMPLE))
+    bad["sections"][1]["shots"][0]["lyric_line"] = "words nobody sang"
+    monkeypatch.setattr(cc, "make_client", lambda: FakeClient([message(bad)]))
+    out = tmp_path / "out"
+    rc = cli.main(["make", "--folder", str(songs_folder(tmp_path, 1)), "--out", str(out), "--json"])
+    report = json.loads(capsys.readouterr().out)  # stdout is only the JSON; the log goes to stderr
+    assert rc == 0 and report["exit_code"] == 0 and not report["dry_run"]
+    (song,) = report["songs"]
+    assert song["status"] == "written" and len(song["files"]) == 3
+    assert all(Path(f).exists() for f in song["files"])
+    assert any("not word for word" in w for w in song["warnings"])
+    assert report["spent_usd"] > 0
+
+
+def test_make_dry_run_json_plans_and_sends_nothing(tmp_path, home, monkeypatch, capsys):
+    monkeypatch.setattr(cc, "make_client", lambda: pytest.fail("dry run must not build a client"))
+    rc = cli.main(["make", "--folder", str(songs_folder(tmp_path, 2)), "--out", str(tmp_path / "out"), "--dry-run", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 0 and report["dry_run"]
+    assert [s["status"] for s in report["songs"]] == ["planned", "planned"]
+    assert report["max_usd_total"] == pytest.approx(sum(s["max_usd"] for s in report["songs"]), abs=1e-3)
+
+
+def test_export_round_trip_is_lossless(tmp_path, home, monkeypatch, capsys):
+    """Synthetic song -> JSON, Markdown and Word -> read back: every shot and prompt survives."""
+    monkeypatch.setattr(cc, "make_client", lambda: FakeClient([message(SAMPLE)]))
+    out = tmp_path / "out"
+    lyrics = tmp_path / "Song 1.txt"
+    lyrics.write_text("line one\nline two\n\nDeath comes knocking, knocking\n", encoding="utf-8")
+    assert cli.main(["make", str(lyrics), "--duration", "0:20", "--out", str(out)]) == 0
+    folder = out / "Song 1"
+    saved = json.loads((folder / "Song 1 - Shot List.json").read_text(encoding="utf-8"))
+    assert saved["shot_list"] == SAMPLE  # JSON is the exact model answer
+    # the fields the animator's rough-cut reads are all there
+    for s in render.all_shots(saved["shot_list"]):
+        assert {"shot", "start", "end", "kind", "motion_prompt", "image_prompt"} <= set(s)
+
+    capsys.readouterr()
+    assert cli.main(["check", str(folder / "Song 1 - Shot List.json"), "--json"]) == 0
+    checked = json.loads(capsys.readouterr().out)
+    assert checked["shots"] == 3 and checked["counts"] == {"still": 1, "hero_motion": 1, "lip_sync": 1}
+    assert checked["warnings"] == saved["warnings"] == []
+
+    md = (folder / "Song 1 - Shot List.md").read_text(encoding="utf-8")
+    d = docx.Document(str(folder / "Song 1 - Shot List.docx"))
+    cells = "\n".join(c.text for t in d.tables for r in t.rows for c in r.cells)
+    for s in render.all_shots(SAMPLE):
+        assert f"### Shot {s['shot']} - {s['start']}-{s['end']}" in md
+        for key in ("image_prompt", "end_frame_prompt", "motion_prompt", "lyric_line"):
+            if s[key]:
+                assert s[key] in md and s[key] in cells
+    assert sum(len(t.rows) - 1 for t in d.tables) == 3  # one row per shot, header excluded
+    assert all(t.rows[0]._tr.trPr is not None and "tblHeader" in t.rows[0]._tr.trPr.xml for t in d.tables)

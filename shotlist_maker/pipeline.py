@@ -40,7 +40,14 @@ Rules for the shot list:
   For still and still_with_moves, put the editing move (push-in, pan, parallax) in "motion_prompt" or leave it
   empty; leave end_frame_prompt empty. For hero_motion, fill image_prompt (start frame), end_frame_prompt and
   motion_prompt. For lip_sync, put the exact lyric line sung in "lyric_line".
+- Copy lyrics exactly as given, in each section's "lyrics" and in every "lyric_line": same words, no
+  paraphrase, no added or dropped words. The program checks lip-sync lines word for word against the lyrics.
+- Number shots 1, 2, 3... straight through the whole song; never restart the count in a new section.
 - Image prompts are self-contained: style, subject, setting, lighting, composition, aspect ratio 16:9.
+  Never write "the same man as before" or "shot 3's character"; repeat the traits, because each prompt is
+  pasted into the image model on its own.
+- "notes" is for the editor: what to cut on (a downbeat, the end of a line), which shot a still can be reused
+  from, or what to check. Leave it empty rather than restate the description.
 - Follow the artist's notes when they are given. Serve the song's meaning; don't illustrate every word literally.
 - risk_flags lists anything an image or video model may refuse, and any line that could be read as a factual
   claim about the artist's life that he should check.
