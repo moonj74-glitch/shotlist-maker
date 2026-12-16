@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as _dt
 import json
 import logging
@@ -42,6 +43,24 @@ def find_sidecar(lyrics_path: Path, exts: set[str]) -> Optional[Path]:
         if p.suffix.lower() in exts and p != lyrics_path:
             return p
     return None
+
+
+_IMAGE_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+
+def load_storyboard_images(folder, title: str) -> list:
+    """Existing storyboard stills named '<song title>.<ext>' become vision input for that song."""
+    d = Path(folder)
+    if not d.is_dir():
+        log.warning("Storyboard folder not found: %s", d)
+        return []
+    want = re.sub(r"[\s_]+", " ", title).strip().lower()
+    out = []
+    for p in sorted(d.iterdir()):
+        mt = _IMAGE_EXTS.get(p.suffix.lower())
+        if mt and re.sub(r"[\s_]+", " ", p.stem).strip().lower() == want:
+            out.append((mt, base64.b64encode(p.read_bytes()).decode("ascii")))
+    return out
 
 
 def load_song(path: Path, args: argparse.Namespace, single: bool) -> dict:
@@ -167,14 +186,20 @@ def cmd_make(args: argparse.Namespace) -> int:
     report["already_done"] = skipped
     log.info("shotlist-maker %s: %d song(s) to do, %d already done, model %s, effort %s", __version__, len(todo), skipped, model, effort)
 
+    storyboards = Path(args.storyboards) if args.storyboards else None
+
     if args.dry_run:
         budget = cc.Budget(per_run, monthly, usage_log)
         total = 0.0
         for s in todo:
+            imgs = load_storyboard_images(storyboards, s["title"]) if storyboards else []
             est = cc.worst_case_cost(model, system + build_user_prompt(s) + json.dumps(SCHEMA), args.max_tokens)
+            if imgs:
+                est += 1500 * len(imgs) * cc.price_for(model)[0] / 1_000_000
             total += est
             report["songs"].append({"title": s["title"], "status": "planned", "max_usd": round(est, 4)})
-            log.info("[dry run] %s: up to $%.2f (length %s)", s["title"], est, s["duration"] or "estimate")
+            log.info("[dry run] %s: up to $%.2f (length %s%s)", s["title"], est, s["duration"] or "estimate",
+                     f", {len(imgs)} storyboard image(s)" if imgs else "")
         log.info("[dry run] Up to $%.2f for %d song(s). Month so far: $%.2f of $%.2f cap. Per-run cap $%.2f. Nothing was sent.",
                  total, len(todo), budget.month_spent(), monthly, per_run)
         report.update(max_usd_total=round(total, 4), month_usd=round(budget.month_spent(), 6), monthly_cap_usd=monthly)
@@ -196,9 +221,16 @@ def cmd_make(args: argparse.Namespace) -> int:
     with cc.RunLock(out_dir):
         for s in todo:
             try:
+                user = build_user_prompt(s)
+                imgs = load_storyboard_images(storyboards, s["title"]) if storyboards else []
+                if imgs:
+                    user += ("\n\nAttached: the existing storyboard image(s) for this song. Match their look, "
+                             "palette, framing and character design in the shot descriptions and image prompts.")
+                    log.info("%s: attaching %d storyboard image(s) from %s", s["title"], len(imgs), storyboards)
                 data = cc.generate_json(
                     client, settings=settings, budget=budget, usage_log=usage_log, program=PROGRAM,
-                    label=s["title"], system=system, user=build_user_prompt(s), schema=SCHEMA, max_tokens=args.max_tokens,
+                    label=s["title"], system=system, user=user, schema=SCHEMA, max_tokens=args.max_tokens,
+                    images=imgs or None,
                 )
             except cc.BudgetExceeded as exc:
                 log.warning("%s", exc)
@@ -333,6 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
     mk.add_argument("--style", help='Visual style, e.g. "hand-painted paper theatre".')
     mk.add_argument("--notes", help="Your notes for the video.")
     mk.add_argument("--notes-file", help="A file with your notes for the video.")
+    mk.add_argument("--storyboards", help="Folder of existing storyboard images; '<song title>.png/.jpg' files are attached so the new shots match the established look.")
     mk.add_argument("--pipeline-file", help="Replace the built-in pipeline description with this text file.")
     mk.add_argument("--model", help=f"Claude model (default {cc.DEFAULT_MODEL}).")
     mk.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help=f"Default {cc.DEFAULT_EFFORT}.")

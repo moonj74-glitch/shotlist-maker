@@ -255,16 +255,25 @@ def generate_json(
     user: str,
     schema: dict,
     max_tokens: int,
+    images: Optional[list] = None,
 ) -> dict:
-    """One structured-output call. Checks the caps first, logs the real cost after."""
+    """One structured-output call. Checks the caps first, logs the real cost after.
+
+    images: optional list of (media_type, base64_data) attached to the user message
+    (vision input such as existing storyboard images); budgeted at ~1500 tokens each.
+    """
     estimate = worst_case_cost(settings.model, system + user + json.dumps(schema), max_tokens)
+    if images:
+        estimate += 1500 * len(images) * price_for(settings.model)[0] / 1_000_000
     budget.check(estimate, label)
 
     kwargs: dict[str, Any] = dict(
         model=settings.model,
         max_tokens=max_tokens,
         system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-        messages=[{"role": "user", "content": user}],
+        messages=[{"role": "user", "content": ([{"type": "text", "text": user}] + [
+            {"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}}
+            for mt, data in (images or [])]) if images else user}],
         thinking={"type": "adaptive"},
         output_config={"effort": settings.effort, "format": {"type": "json_schema", "schema": schema}},
     )
