@@ -19,7 +19,9 @@ In `<output folder>\<Song Title>\`:
 Nothing is overwritten. Running a song again with `--force` writes `... Shot List v2.docx`.
 
 The shot list also flags timing gaps and overlaps, hero shots longer than 10 seconds, and anything an
-image or video model is likely to refuse (main-subject toy minifigures, military content).
+image or video model is likely to refuse (main-subject toy minifigures, military content). The program
+itself also checks that every lip-sync line is word for word in the lyrics, that hero shots have start,
+end and motion prompts, and that shots are numbered 1, 2, 3... through the song.
 
 ## One-time setup on Windows
 
@@ -75,6 +77,16 @@ See this month's API spend (both programs):
 ```
 shotlist usage
 ```
+
+Re-check a saved shot list without spending anything (the file is never rewritten):
+
+```
+shotlist check "Death Comes Knocking - Shot List.json"
+```
+
+For scripts and AI agents (Vibe, GPT): add `--json` to `make`, `check` or `usage`. Standard output is
+then one JSON object (for `make`: each song's status, files written, warnings and the spend); the log
+stays on standard error.
 
 All options: `shotlist make --help`.
 

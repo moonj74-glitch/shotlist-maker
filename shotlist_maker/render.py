@@ -1,6 +1,7 @@
 """Turn the shot list JSON into a Markdown file and a Word document, and check the timing."""
 from __future__ import annotations
 
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -47,6 +48,37 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
             warnings.append(f"The last shot ends at {fmt_time(prev_end)}, after the song ends ({fmt_time(duration)}).")
         elif prev_end < duration - 3:
             warnings.append(f"The last shot ends at {fmt_time(prev_end)}; the song runs to {fmt_time(duration)}.")
+    return warnings
+
+
+def _words(text: str) -> str:
+    """Lowercase words only, so 'Don’t' and "don't," compare equal; [m:ss] stamps dropped."""
+    return " ".join(re.sub(r"[\W_]+", " ", re.sub(r"\[\d+:\d{2}\]", " ", text or "").lower()).split())
+
+
+def check_content(data: dict, lyrics: Optional[str] = None) -> list[str]:
+    """Warnings an editor would hit when generating: lip-sync lines that aren't the real lyric,
+    hero shots missing a frame or motion, and shot numbers that skip or repeat.
+    lyrics defaults to the sections' own lyrics (all a saved JSON has)."""
+    warnings: list[str] = []
+    source = _words(lyrics if lyrics is not None else "\n".join(s.get("lyrics", "") for s in data.get("sections", [])))
+    shots = all_shots(data)
+    for shot in shots:
+        label, kind = f"Shot {shot.get('shot')}", shot.get("kind")
+        if kind == "lip_sync":
+            line = _words(shot.get("lyric_line", ""))
+            if not line:
+                warnings.append(f"{label}: lip-sync shot has no lyric line.")
+            elif source and f" {line} " not in f" {source} ":
+                warnings.append(f"{label}: lip-sync line \"{shot['lyric_line']}\" is not word for word in the lyrics.")
+        if kind == "hero_motion":
+            missing = [n for k, n in (("image_prompt", "start frame"), ("end_frame_prompt", "end frame"),
+                                      ("motion_prompt", "motion")) if not (shot.get(k) or "").strip()]
+            if missing:
+                warnings.append(f"{label}: hero motion shot has no {' or '.join(missing)} prompt.")
+    numbers = [s.get("shot") for s in shots]
+    if numbers != list(range(1, len(numbers) + 1)):
+        warnings.append("Shot numbers skip, repeat or restart; they should run 1, 2, 3... through the song.")
     return warnings
 
 
@@ -103,6 +135,16 @@ def to_markdown(data: dict, meta: dict, warnings: list[str]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def _repeat_header(row) -> None:
+    """Repeat the table's header row at the top of each page in Word."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    el = OxmlElement("w:tblHeader")
+    el.set(qn("w:val"), "true")
+    row._tr.get_or_add_trPr().append(el)
+
+
 def to_docx(data: dict, meta: dict, warnings: list[str], path: Path) -> None:
     import docx
     from docx.enum.section import WD_ORIENT
@@ -151,6 +193,7 @@ def to_docx(data: dict, meta: dict, warnings: list[str], path: Path) -> None:
             lp.add_run(section["lyrics"]).italic = True
         table = doc.add_table(rows=1, cols=5)
         table.style = "Table Grid"
+        _repeat_header(table.rows[0])
         for cell, head in zip(table.rows[0].cells, ["Shot", "Time", "Kind", "What we see", "Prompts"]):
             cell.text = ""
             cell.paragraphs[0].add_run(head).bold = True
