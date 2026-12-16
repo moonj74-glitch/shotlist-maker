@@ -272,7 +272,7 @@ def test_make_json_prints_one_machine_readable_summary(tmp_path, home, monkeypat
     report = json.loads(capsys.readouterr().out)  # stdout is only the JSON; the log goes to stderr
     assert rc == 0 and report["exit_code"] == 0 and not report["dry_run"]
     (song,) = report["songs"]
-    assert song["status"] == "written" and len(song["files"]) == 3
+    assert song["status"] == "written" and len(song["files"]) == 4
     assert all(Path(f).exists() for f in song["files"])
     assert any("not word for word" in w for w in song["warnings"])
     assert report["spent_usd"] > 0
@@ -317,3 +317,41 @@ def test_export_round_trip_is_lossless(tmp_path, home, monkeypatch, capsys):
                 assert s[key] in md and s[key] in cells
     assert sum(len(t.rows) - 1 for t in d.tables) == 3  # one row per shot, header excluded
     assert all(t.rows[0]._tr.trPr is not None and "tblHeader" in t.rows[0]._tr.trPr.xml for t in d.tables)
+
+
+def test_prompt_sheet_matches_rough_cut_naming(tmp_path, home, monkeypatch, capsys):
+    """The CSV carries every prompt and names files the way the animator's rough-cut matches them."""
+    import csv
+    import re
+    monkeypatch.setattr(cc, "make_client", lambda: FakeClient([message(SAMPLE)]))
+    out = tmp_path / "out"
+    assert cli.main(["make", str(songs_folder(tmp_path, 1) / "Song 1.txt"), "--out", str(out)]) == 0
+    sheet = out / "Song 1" / "Song 1 - Shot List - Prompts.csv"
+    rows = list(csv.DictReader(open(sheet, encoding="utf-8-sig")))
+    assert [r["shot"] for r in rows] == ["1", "2", "3"]
+    by = {r["shot"]: r for r in rows}
+    assert by["1"]["save_image_as"] == "S001.png" and by["1"]["save_clip_as"] == ""
+    assert by["2"]["kind"] == "hero_motion" and by["2"]["save_clip_as"] == "S002 clip.mp4"
+    assert by["2"]["end_frame_prompt"] == "Door open" and by["2"]["save_end_frame_as"] == "End Frames\\S002 end.png"
+    assert by["3"]["lyric_line"] == "Death comes knocking" and by["3"]["seconds"] == "10.0"
+    # rough-cut.js: /(?:^|[^a-z0-9])(?:shot|s)[\s_-]*0*(\d{1,3})(?!\d)/i on the file's base name
+    rc = re.compile(r"(?:^|[^a-z0-9])(?:shot|s)[\s_-]*0*(\d{1,3})(?!\d)", re.I)
+    for r in rows:
+        for col in ("save_image_as", "save_clip_as"):
+            if r[col]:
+                assert int(rc.search(Path(r[col]).stem).group(1)) == int(r["shot"])
+
+    capsys.readouterr()
+    assert cli.main(["export", str(out / "Song 1" / "Song 1 - Shot List.json"), "--json"]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert again["shots"] == 3 and again["file"].endswith("Prompts v2.csv")
+    assert open(again["file"], encoding="utf-8-sig").read() == open(sheet, encoding="utf-8-sig").read()
+
+
+def test_prompt_sheet_guards_formula_cells(tmp_path):
+    data = json.loads(json.dumps(SAMPLE))
+    data["sections"][1]["shots"][0]["lyric_line"] = "-and then the door"
+    render.to_prompt_csv(data, tmp_path / "p.csv")
+    import csv
+    rows = list(csv.DictReader(open(tmp_path / "p.csv", encoding="utf-8-sig")))
+    assert rows[2]["lyric_line"] == "'-and then the door"

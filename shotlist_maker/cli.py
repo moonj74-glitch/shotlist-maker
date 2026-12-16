@@ -17,7 +17,7 @@ from typing import Optional
 from . import __version__
 from . import creditcore as cc
 from .pipeline import DEFAULT_PIPELINE, SCHEMA, SYSTEM_PROMPT, build_user_prompt
-from .render import all_shots, check_content, check_timing, counts, to_docx, to_markdown
+from .render import all_shots, check_content, check_timing, counts, to_docx, to_markdown, to_prompt_csv
 
 PROGRAM = "shotlist-maker"
 log = logging.getLogger(PROGRAM)
@@ -123,7 +123,9 @@ def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[li
     md_path.write_text(to_markdown(data, meta, warnings), encoding="utf-8")
     docx_path = base.with_name(base.name + ".docx")
     to_docx(data, meta, warnings, docx_path)
-    return [docx_path, md_path, json_path], warnings
+    csv_path = base.with_name(base.name + " - Prompts.csv")
+    to_prompt_csv(data, csv_path)
+    return [docx_path, md_path, json_path, csv_path], warnings
 
 
 def cmd_make(args: argparse.Namespace) -> int:
@@ -266,6 +268,25 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    """Write the prompt spreadsheet for a saved shot list (e.g. one made before it existed). No API use;
+    never overwrites (a second export gets ' v2')."""
+    path = Path(args.json_file)
+    if not path.exists():
+        raise SystemExit(f"Shot list JSON not found: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    data = payload.get("shot_list", payload)
+    if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
+        raise SystemExit(f"Not a shot list JSON (no sections): {path}")
+    out = cc.next_version_path(path.parent, path.stem + " - Prompts", ".csv")
+    to_prompt_csv(data, out)
+    if args.json:
+        print(json.dumps({"file": str(out), "shots": len(all_shots(data))}, indent=2))
+    else:
+        print(f"Wrote {out}")
+    return 0
+
+
 def cmd_usage(args: argparse.Namespace) -> int:
     cfg = cc.load_config(args.config, "shotlist")
     usage_log = cc.UsageLog(Path(cfg.get("usage_log") or cc.default_home() / "usage.jsonl"))
@@ -332,6 +353,11 @@ def build_parser() -> argparse.ArgumentParser:
     ck.add_argument("json_file", help="A '* - Shot List.json' written by 'make'.")
     ck.add_argument("--json", action="store_true", help="Print machine-readable JSON for scripts and AI agents.")
     ck.set_defaults(func=cmd_check)
+
+    ex = sub.add_parser("export", help="Write the prompt spreadsheet (CSV) for a saved shot-list JSON (no API use).")
+    ex.add_argument("json_file", help="A '* - Shot List.json' written by 'make'.")
+    ex.add_argument("--json", action="store_true", help="Print machine-readable JSON for scripts and AI agents.")
+    ex.set_defaults(func=cmd_export)
 
     us = sub.add_parser("usage", help="Show this month's Claude API spend from the usage log.")
     us.add_argument("--month", help="YYYY-MM (default this month).")

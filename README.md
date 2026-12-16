@@ -15,6 +15,8 @@ In `<output folder>\<Song Title>\`:
 - `<Song Title> - Shot List.docx` (landscape Word table: shot, time, kind, what we see, prompts)
 - `<Song Title> - Shot List.md` (same thing as plain text)
 - `<Song Title> - Shot List.json` (raw data, for GPT or other tools)
+- `<Song Title> - Shot List - Prompts.csv` (one row per shot: times, lyric line, image / end-frame /
+  motion prompts, and the file name to save each result under, for copying prompts into Dreamina or Kling)
 
 Nothing is overwritten. Running a song again with `--force` writes `... Shot List v2.docx`.
 
@@ -84,7 +86,23 @@ Re-check a saved shot list without spending anything (the file is never rewritte
 shotlist check "Death Comes Knocking - Shot List.json"
 ```
 
-For scripts and AI agents (Vibe, GPT): add `--json` to `make`, `check` or `usage`. Standard output is
+Write the prompt spreadsheet for a shot list made before this existed (no API use):
+
+```
+shotlist export "Death Comes Knocking - Shot List.json"
+```
+
+### From shot list to rough cut
+
+Save each generated image under the name in the `save_image_as` column (`S007.png`) and each clip under
+`save_clip_as` (`S007 clip.mp4`), all in one folder. Put hero-shot end frames in its `End Frames`
+subfolder, not beside the start frame. The animator's rough cut then matches them by shot number:
+
+```
+node music-video.js rough-cut --shotlist "Song - Shot List.json" --media "that folder" --audio "Song.wav" --output "Rough Cut 1.mp4"
+```
+
+For scripts and AI agents (Vibe, GPT): add `--json` to `make`, `check`, `export` or `usage`. Standard output is
 then one JSON object (for `make`: each song's status, files written, warnings and the spend); the log
 stays on standard error.
 
