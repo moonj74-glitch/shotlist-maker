@@ -1,6 +1,7 @@
 """Turn the shot list JSON into a Markdown file and a Word document, and check the timing."""
 from __future__ import annotations
 
+import csv
 import re
 from collections import Counter
 from pathlib import Path
@@ -133,6 +134,43 @@ def to_markdown(data: dict, meta: dict, warnings: list[str]) -> str:
     if warnings:
         out += ["## Timing warnings", ""] + [f"- {w}" for w in warnings] + [""]
     return "\n".join(out).rstrip() + "\n"
+
+
+PROMPT_COLUMNS = [
+    "shot", "start", "end", "seconds", "kind", "section", "lyric_line", "image_prompt", "end_frame_prompt",
+    "motion_prompt", "save_image_as", "save_clip_as", "save_end_frame_as",
+]
+
+
+def _csv_safe(value) -> str:
+    """A cell starting with = + - @ (or tab/CR) runs as a formula in Excel; an apostrophe keeps it plain text."""
+    text = "" if value is None else str(value)
+    return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+
+
+def to_prompt_csv(data: dict, path: Path) -> None:
+    """One row per shot with its prompts and the file names the animator's rough-cut matches
+    ("S007.png", "S007 clip.mp4"). End frames go in an "End Frames" subfolder, because a second
+    S007 image beside the start frame would be read as part of the same shot."""
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=PROMPT_COLUMNS)
+        w.writeheader()
+        for sec in data.get("sections", []):
+            for s in sec.get("shots", []):
+                start, end = parse_time(s.get("start")), parse_time(s.get("end"))
+                tag = f"S{int(s['shot']):03d}" if str(s.get("shot", "")).isdigit() else f"S{s.get('shot')}"
+                kind = s.get("kind", "")
+                row = {
+                    "shot": s.get("shot"), "start": s.get("start"), "end": s.get("end"),
+                    "seconds": f"{end - start:.1f}" if start is not None and end is not None else "",
+                    "kind": kind, "section": sec.get("section", ""), "lyric_line": s.get("lyric_line", ""),
+                    "image_prompt": s.get("image_prompt", ""), "end_frame_prompt": s.get("end_frame_prompt", ""),
+                    "motion_prompt": s.get("motion_prompt", ""),
+                    "save_image_as": f"{tag}.png",
+                    "save_clip_as": f"{tag} clip.mp4" if kind in ("hero_motion", "lip_sync") else "",
+                    "save_end_frame_as": f"End Frames\\{tag} end.png" if kind == "hero_motion" else "",
+                }
+                w.writerow({k: _csv_safe(v) for k, v in row.items()})
 
 
 def _repeat_header(row) -> None:
