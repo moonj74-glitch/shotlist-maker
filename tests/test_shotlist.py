@@ -1,4 +1,5 @@
 import json
+import base64
 from pathlib import Path
 
 import docx
@@ -355,3 +356,33 @@ def test_prompt_sheet_guards_formula_cells(tmp_path):
     import csv
     rows = list(csv.DictReader(open(tmp_path / "p.csv", encoding="utf-8-sig")))
     assert rows[2]["lyric_line"] == "'-and then the door"
+
+
+def test_storyboard_images_attached_as_vision_input(tmp_path, home, monkeypatch):
+    folder = songs_folder(tmp_path)
+    boards = tmp_path / "boards"
+    boards.mkdir()
+    (boards / "Song 1.png").write_bytes(b"\x89PNG fake")
+    (boards / "Some Other Song.jpg").write_bytes(b"\xff\xd8 fake")  # must not match
+    fake = FakeClient([message(SAMPLE)])
+    monkeypatch.setattr(cc, "make_client", lambda: fake)
+    rc = cli.main(["make", "--folder", str(folder), "--out", str(tmp_path / "out"),
+                   "--storyboards", str(boards)])
+    assert rc == 0 and len(fake.calls) == 1
+    content = fake.calls[0]["messages"][0]["content"]
+    assert isinstance(content, list)
+    assert [b.get("type") for b in content] == ["text", "image"]
+    assert "storyboard image" in content[0]["text"]
+    img = content[1]
+    assert img["source"]["media_type"] == "image/png"
+    assert img["source"]["data"] == base64.b64encode(b"\x89PNG fake").decode("ascii")
+
+
+def test_storyboard_name_matching_ignores_spaces_and_underscores(tmp_path):
+    boards = tmp_path / "b"
+    boards.mkdir()
+    (boards / "death_comes_knocking.PNG").write_bytes(b"x")
+    imgs = cli.load_storyboard_images(boards, "Death Comes Knocking")
+    assert len(imgs) == 1 and imgs[0][0] == "image/png"
+    assert cli.load_storyboard_images(boards, "Another Song") == []
+    assert cli.load_storyboard_images(tmp_path / "missing", "Death Comes Knocking") == []
