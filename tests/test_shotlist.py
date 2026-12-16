@@ -212,3 +212,34 @@ def test_missing_key_stops_cleanly_without_spending(tmp_path, home, monkeypatch)
     rc = cli.main(["make", "--folder", str(songs_folder(tmp_path, 1)), "--out", str(tmp_path / "out")])
     assert rc == 2
     assert not (home / "usage.jsonl").exists() or (home / "usage.jsonl").read_text() == ""
+
+
+def test_sub_second_shot_warns():
+    data = json.loads(json.dumps(SAMPLE))
+    data["sections"][0]["shots"][1]["end"] = "0:05.4"
+    w = render.check_timing(data, duration=20)
+    assert any("too short to cut" in x and "0.4s" in x for x in w)
+    assert render.check_timing(SAMPLE, duration=20) == []
+
+
+def test_check_command_is_read_only_and_json(tmp_path, capsys):
+    data = json.loads(json.dumps(SAMPLE))
+    data["sections"][1]["shots"][0]["start"] = "0:14"  # creates a gap warning
+    payload = {"meta": {"title": "Test Song", "duration_text": "0:20"}, "warnings": [], "shot_list": data}
+    f = tmp_path / "Test Song - Shot List.json"
+    before = json.dumps(payload, indent=2)
+    f.write_text(before, encoding="utf-8")
+    assert cli.main(["check", str(f), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["song_title"] == "Test Song" and result["shots"] == 3
+    assert result["counts"] == {"still": 1, "hero_motion": 1, "lip_sync": 1}
+    assert any("gap" in x for x in result["warnings"])
+    assert f.read_text(encoding="utf-8") == before  # never rewritten
+
+
+def test_usage_json_is_machine_readable(home, capsys):
+    cc.UsageLog(home / "usage.jsonl").append({"program": "shotlist-maker", "cost_usd": 1.25, "input_tokens": 10, "output_tokens": 20})
+    assert cli.main(["usage", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["calls"] == 1 and payload["total_usd"] == 1.25
+    assert payload["by_program"]["shotlist-maker"]["output_tokens"] == 20

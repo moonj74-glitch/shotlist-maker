@@ -17,7 +17,7 @@ from typing import Optional
 from . import __version__
 from . import creditcore as cc
 from .pipeline import DEFAULT_PIPELINE, SCHEMA, SYSTEM_PROMPT, build_user_prompt
-from .render import check_timing, to_docx, to_markdown
+from .render import all_shots, check_timing, counts, to_docx, to_markdown
 
 PROGRAM = "shotlist-maker"
 log = logging.getLogger(PROGRAM)
@@ -214,10 +214,65 @@ def _fatal(exc: Exception) -> bool:
     return isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.APIConnectionError))
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    """Re-validate a saved shot-list JSON. Read-only: the file is never rewritten, so saved sections/shots are preserved."""
+    path = Path(args.json_file)
+    if not path.exists():
+        raise SystemExit(f"Shot list JSON not found: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    data = payload.get("shot_list", payload)
+    meta = payload.get("meta", {})
+    duration = None
+    duration_text = meta.get("duration_text") or ""
+    if duration_text and duration_text != "estimated (no audio given)":
+        duration = cc.parse_time(duration_text)
+    warnings = check_timing(data, duration)
+    result = {
+        "file": str(path),
+        "song_title": data.get("song_title") or meta.get("title"),
+        "shots": len(all_shots(data)),
+        "counts": dict(counts(data)),
+        "warnings": warnings,
+        "saved_warnings": payload.get("warnings", []),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"{result['song_title']}: {result['shots']} shots ({', '.join(f'{v} {k}' for k, v in sorted(result['counts'].items()))})")
+        if warnings:
+            for w in warnings:
+                print(f"WARNING: {w}")
+        else:
+            print("No timing warnings.")
+    return 0
+
+
 def cmd_usage(args: argparse.Namespace) -> int:
     cfg = cc.load_config(args.config, "shotlist")
     usage_log = cc.UsageLog(Path(cfg.get("usage_log") or cc.default_home() / "usage.jsonl"))
-    print(usage_log.summary(args.month))
+    if not args.json:
+        print(usage_log.summary(args.month))
+        return 0
+    month = args.month or _dt.date.today().strftime("%Y-%m")
+    rows = [r for r in usage_log.records() if str(r.get("time", "")).startswith(month)]
+    by_prog: dict[str, list[dict]] = {}
+    for r in rows:
+        by_prog.setdefault(r.get("program", "?"), []).append(r)
+    payload = {
+        "month": month,
+        "calls": len(rows),
+        "total_usd": round(sum(r.get("cost_usd", 0.0) for r in rows), 6),
+        "by_program": {
+            prog: {
+                "calls": len(rs),
+                "usd": round(sum(x.get("cost_usd", 0.0) for x in rs), 6),
+                "input_tokens": sum(int(x.get("input_tokens", 0) or 0) for x in rs),
+                "output_tokens": sum(int(x.get("output_tokens", 0) or 0) for x in rs),
+            }
+            for prog, rs in sorted(by_prog.items())
+        },
+    }
+    print(json.dumps(payload, indent=2))
     return 0
 
 
@@ -253,8 +308,14 @@ def build_parser() -> argparse.ArgumentParser:
     mk.add_argument("-v", "--verbose", action="store_true")
     mk.set_defaults(func=cmd_make)
 
+    ck = sub.add_parser("check", help="Re-validate a saved shot-list JSON (read-only; never rewrites the file).")
+    ck.add_argument("json_file", help="A '* - Shot List.json' written by 'make'.")
+    ck.add_argument("--json", action="store_true", help="Print machine-readable JSON for scripts and AI agents.")
+    ck.set_defaults(func=cmd_check)
+
     us = sub.add_parser("usage", help="Show this month's Claude API spend from the usage log.")
     us.add_argument("--month", help="YYYY-MM (default this month).")
+    us.add_argument("--json", action="store_true", help="Print machine-readable JSON for scripts and AI agents.")
     us.add_argument("--config")
     us.set_defaults(func=cmd_usage)
     return ap
