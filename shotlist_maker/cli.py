@@ -48,19 +48,22 @@ def find_sidecar(lyrics_path: Path, exts: set[str]) -> Optional[Path]:
 _IMAGE_EXTS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 
-def load_storyboard_images(folder, title: str) -> list:
-    """Existing storyboard stills named '<song title>.<ext>' become vision input for that song."""
+def find_storyboard_images(folder, title: str) -> list:
+    """Storyboard stills named '<song title>.<ext>' in the folder, as paths."""
     d = Path(folder)
     if not d.is_dir():
         log.warning("Storyboard folder not found: %s", d)
         return []
     want = re.sub(r"[\s_]+", " ", title).strip().lower()
-    out = []
-    for p in sorted(d.iterdir()):
-        mt = _IMAGE_EXTS.get(p.suffix.lower())
-        if mt and re.sub(r"[\s_]+", " ", p.stem).strip().lower() == want:
-            out.append((mt, base64.b64encode(p.read_bytes()).decode("ascii")))
-    return out
+    return [p for p in sorted(d.iterdir())
+            if _IMAGE_EXTS.get(p.suffix.lower())
+            and re.sub(r"[\s_]+", " ", p.stem).strip().lower() == want]
+
+
+def load_storyboard_images(folder, title: str) -> list:
+    """Existing storyboard stills named '<song title>.<ext>' become vision input for that song."""
+    return [(_IMAGE_EXTS[p.suffix.lower()], base64.b64encode(p.read_bytes()).decode("ascii"))
+            for p in find_storyboard_images(folder, title)]
 
 
 def load_song(path: Path, args: argparse.Namespace, single: bool) -> dict:
@@ -192,14 +195,14 @@ def cmd_make(args: argparse.Namespace) -> int:
         budget = cc.Budget(per_run, monthly, usage_log)
         total = 0.0
         for s in todo:
-            imgs = load_storyboard_images(storyboards, s["title"]) if storyboards else []
+            n_imgs = len(find_storyboard_images(storyboards, s["title"])) if storyboards else 0
             est = cc.worst_case_cost(model, system + build_user_prompt(s) + json.dumps(SCHEMA), args.max_tokens)
-            if imgs:
-                est += 1500 * len(imgs) * cc.price_for(model)[0] / 1_000_000
+            if n_imgs:
+                est += 1500 * n_imgs * cc.price_for(model)[0] / 1_000_000
             total += est
             report["songs"].append({"title": s["title"], "status": "planned", "max_usd": round(est, 4)})
             log.info("[dry run] %s: up to $%.2f (length %s%s)", s["title"], est, s["duration"] or "estimate",
-                     f", {len(imgs)} storyboard image(s)" if imgs else "")
+                     f", {n_imgs} storyboard image(s)" if n_imgs else "")
         log.info("[dry run] Up to $%.2f for %d song(s). Month so far: $%.2f of $%.2f cap. Per-run cap $%.2f. Nothing was sent.",
                  total, len(todo), budget.month_spent(), monthly, per_run)
         report.update(max_usd_total=round(total, 4), month_usd=round(budget.month_spent(), 6), monthly_cap_usd=monthly)
