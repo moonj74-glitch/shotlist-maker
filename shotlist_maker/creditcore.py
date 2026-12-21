@@ -210,8 +210,29 @@ def _charge(row: dict) -> float:
 
 def _check_time(row: dict) -> None:
     """Raises ValueError if nobody can tell which month a line belongs to."""
-    if not isinstance(row.get("time"), str) or _dt.datetime.fromisoformat(row["time"]).strftime("%Y-%m") != row["time"][:7]:
+    if not isinstance(row.get("time"), str):
         raise ValueError("no usable time")
+    when = _dt.datetime.fromisoformat(row["time"])
+    if when.year < 2000 or f"{when:%Y-%m}" != row["time"][:7]:  # older than any paid call: the date is wrong
+        raise ValueError("no usable time")
+
+
+def _parse(text: str) -> Any:
+    """JSON, or ValueError. Text nested thousands deep makes the parser give up with a different error."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("nested too deeply to read") from None
+
+
+def _program(row: dict) -> str:
+    return str(row.get("program") or "?")
+
+
+def _total(amounts) -> Optional[float]:
+    """The sum, or None when it is too large to write down."""
+    total = sum(float(a) for a in amounts)
+    return round(total, 6) if math.isfinite(total) else None
 
 
 class UsageLog:
@@ -246,11 +267,13 @@ class UsageLog:
             raw = _patiently(lambda: self.reserved_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
+        except UnicodeDecodeError:  # no program writes this, so something else changed the file: don't trust its amounts
+            raw = ""
         except OSError as exc:  # e.g. access denied after the retries: unknown, never zero
             raise LedgerUnreadable(
                 f"{self.reserved_path} can't be opened, so this month's spend can't be checked: {exc}") from None
         try:
-            data = json.loads(raw)
+            data = _parse(raw)
             if not isinstance(data, dict):
                 raise ValueError("not a map")
             for r in data.values():
@@ -271,7 +294,7 @@ class UsageLog:
 
     def reserved_spend(self, month: Optional[str] = None) -> float:
         month = month or _dt.date.today().strftime("%Y-%m")
-        total = sum(r["usd"] for r in self.reservations().values() if r["time"].startswith(month))
+        total = sum(float(r["usd"]) for r in self.reservations().values() if r["time"].startswith(month))
         if not math.isfinite(total):  # inf would be invalid JSON and a lie; refuse instead
             raise LedgerUnreadable(f"{self.reserved_path} holds more than can be represented as a total, "
                                    "so this month's spend can't be checked")
@@ -291,14 +314,15 @@ class UsageLog:
             if not line:
                 continue
             try:
-                r = json.loads(line)
+                r = _parse(line)
                 r["cost_usd"] = _charge(r)
                 _check_time(r)
-            except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+            except (ValueError, TypeError, AttributeError, OverflowError):
                 self.damaged.append(n)
                 continue
-            # Draft Stills writes a line before each call and another after: the later one stands
-            key = r.get("intent_id") if isinstance(r.get("intent_id"), str) and r["intent_id"].strip() else n
+            # Draft Stills writes a line before each call and another after: the later one stands. Only the program that
+            # made a call writes about it, so the same id under another program is another call, and both count.
+            key = (_program(r), r["intent_id"]) if isinstance(r.get("intent_id"), str) and r["intent_id"].strip() else n
             rows.pop(key, None)
             rows[key] = r
         if len(self.damaged) > self._warned:
@@ -329,6 +353,10 @@ class UsageLog:
     def summary(self, month: Optional[str] = None) -> str:
         """Human report: an unreadable log or an unrepresentable total is shown as DO NOT KNOW, never a crash or $inf."""
         month = month or _dt.date.today().strftime("%Y-%m")
+        try:  # before the log: see Budget.month_spent
+            held, held_error = self.reserved_spend(month), None
+        except LedgerUnreadable as exc:
+            held, held_error = 0, exc
         try:
             all_rows = self.records()
             open_error = None
@@ -337,29 +365,61 @@ class UsageLog:
         rows = [r for r in all_rows if str(r.get("time", "")).startswith(month)]
         by_prog: dict[str, list] = {}
         for r in rows:
-            by_prog.setdefault(r.get("program", "?"), []).append(r)
+            by_prog.setdefault(_program(r), []).append(r)
         lines = [f"Claude API use for {month} (log: {self.path})"]
         if open_error is not None:
             lines.append(f"  {self.path} can't be opened, so the log total is DO NOT KNOW: {open_error}")
         for prog, rs in sorted(by_prog.items()):
-            cost = sum(x.get("cost_usd", 0.0) for x in rs)
-            tin = sum(x.get("input_tokens", 0) for x in rs)
-            tout = sum(x.get("output_tokens", 0) for x in rs)
-            cost_text = f"${cost:.2f}" if math.isfinite(cost) else "DO NOT KNOW (too large to represent)"
+            cost = _total(x["cost_usd"] for x in rs)
+            tin, tout = _tokens(rs, "input_tokens"), _tokens(rs, "output_tokens")
+            cost_text = f"${cost:.2f}" if cost is not None else "DO NOT KNOW (too large to represent)"
             lines.append(f"  {prog}: {len(rs)} calls, {cost_text}, {tin:,} input / {tout:,} output tokens")
-        try:
-            held = self.reserved_spend(month)
-        except LedgerUnreadable as exc:
-            held = 0
-            lines.append(f"  {exc}")
+        if held_error is not None:
+            lines.append(f"  {held_error}")
         if held:
             lines.append(f"  Still running, or ended without a known cost: up to ${held:.2f} (counts against the monthly cap)")
-        total = sum(x.get("cost_usd", 0.0) for x in rows)
-        lines.append(f"  Total: ${total:.2f}" if math.isfinite(total) else "  Total: DO NOT KNOW (too large to represent)")
+        total = _total(x["cost_usd"] for x in rows)
+        lines.append(f"  Total: ${total:.2f}" if total is not None else "  Total: DO NOT KNOW (too large to represent)")
         if self.damaged:
             lines.append(f"  The real total may be higher: {len(self.damaged)} line(s) can't be read (the first is line "
                          f"{self.damaged[0]}). Paid runs are refused until that is put right.")
         return "\n".join(lines)
+
+    def report(self, month: Optional[str] = None) -> dict:
+        """The same as summary(), for programs. An amount that can't be known is null, with the reason in "problems"."""
+        month = month or _dt.date.today().strftime("%Y-%m")
+        problems = []
+        try:  # before the log: see Budget.month_spent
+            held = self.reserved_spend(month)
+        except LedgerUnreadable as exc:
+            held = None
+            problems.append(str(exc))
+        opened = True
+        try:
+            rows = [r for r in self.records() if r["time"].startswith(month)]
+        except OSError as exc:
+            rows, opened = [], False
+            problems.append(f"{self.path} can't be opened: {exc}")
+        by_prog: dict[str, list] = {}
+        for r in rows:
+            by_prog.setdefault(_program(r), []).append(r)
+        total = _total(r["cost_usd"] for r in rows) if opened else None
+        if self.damaged:
+            problems.append(f"{len(self.damaged)} line(s) can't be read, so the real total may be higher than total_usd")
+        elif opened and total is None:
+            problems.append("the total is too large to represent")
+        return {
+            "month": month, "calls": len(rows) if opened else None, "total_usd": total, "running_or_unknown_usd": held,
+            "unreadable_lines": len(self.damaged), "problems": problems,
+            "by_program": {prog: {"calls": len(rs), "usd": _total(x["cost_usd"] for x in rs),
+                                  "input_tokens": _tokens(rs, "input_tokens"), "output_tokens": _tokens(rs, "output_tokens")}
+                           for prog, rs in sorted(by_prog.items())},
+        }
+
+
+def _tokens(rows: list, name: str) -> int:
+    """Token counts are for information only: one that is missing or damaged adds nothing."""
+    return sum(int(v) for r in rows if isinstance(v := r.get(name), (int, float)) and not isinstance(v, bool) and 0 <= v < 1e15)
 
 
 # ---------------------------------------------------------------- budget
@@ -381,8 +441,11 @@ class Budget:
     stopped: str = ""  # set when a cost can no longer be bounded; no more calls this run
 
     def month_spent(self) -> float:
-        """Read fresh every time: other programs spend from the same month."""
-        total = self.usage_log.month_spend() + self.usage_log.reserved_spend()
+        """Read fresh every time: other programs spend from the same month. What is set aside is read before the log: a
+        program finishing a call writes the log first and clears its amount second, so a report that takes no lock can for
+        a moment count that call twice, never miss it. The check before a call holds the lock and sees neither."""
+        held = self.usage_log.reserved_spend()
+        total = self.usage_log.month_spend() + held
         if not math.isfinite(total):  # combined log + reserves can overflow even when each is finite
             raise LedgerUnreadable("this month's spend is too large to represent, so it can't be checked")
         return total
@@ -583,7 +646,7 @@ def generate_json(
                 else:
                     log.warning("%s: the call ended without a cost, so up to $%.2f is counted for it.", label, estimate)
                     budget.hold(rid, estimate)
-            except (OSError, BudgetExceeded) as err:  # what was set aside just stays counted
+            except Exception as err:  # what was set aside just stays counted; the first problem is the one to report
                 log.error("%s", err)
             if not again or turn == RETRIES:
                 raise
@@ -616,8 +679,9 @@ def generate_json(
             "seconds": round(time.time() - started, 1),
             **note,
         })
-    except (OSError, BudgetExceeded) as exc:  # the answer is paid for: keep it; the reservation still counts
-        log.error("%s: the cost ($%.4f) could not be logged, so $%.2f stays set aside: %s", label, cost, estimate, exc)
+    except Exception as exc:  # the answer is paid for: keep it, whatever is wrong with the files
+        log.error("%s: the call cost $%.4f, but the usage log or the $%.2f set aside for it could not be brought up to date: %s",
+                  label, cost, estimate, exc)
     log.info("%s: %s, $%.4f (run total $%.2f)", label, served_by, cost, budget.spent_this_run)
 
     if msg.stop_reason == "refusal":

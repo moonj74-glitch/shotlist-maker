@@ -126,6 +126,8 @@ All options: `shotlist make --help`.
   cap. Update both together: an older copy of either one doesn't see what the other has set aside.
 - If a call breaks off and its cost never comes back, the most it could have cost stays counted for the month
   (`shotlist usage` shows it). The real figure is in the Claude Console.
+- `usage --json` gives `null` for an amount that can't be known and lists the reasons under `problems`. A report made
+  while another program is finishing a call can count that call twice for a moment. The check before a call can't.
 - If a line in the usage log can't be read, priced or dated, no paid call is made and the message names the line. A
   damaged line could be a call nobody has counted. Check the real spend in the Claude Console, keep a copy of the
   file, then correct that line. The programs never change or clear the log themselves. Reports still work.

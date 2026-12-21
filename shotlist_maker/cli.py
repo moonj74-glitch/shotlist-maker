@@ -478,33 +478,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
     if not args.json:
         print(usage_log.summary(args.month))
         return 0
-    month = args.month or _dt.date.today().strftime("%Y-%m")
-    rows = [r for r in usage_log.records() if str(r.get("time", "")).startswith(month)]
-    by_prog: dict[str, list[dict]] = {}
-    for r in rows:
-        by_prog.setdefault(r.get("program", "?"), []).append(r)
-    try:
-        held = usage_log.reserved_spend(month)
-    except cc.LedgerUnreadable as exc:
-        held = None
-        logging.getLogger(PROGRAM).warning("%s", exc)
-    payload = {
-        "month": month,
-        "calls": len(rows),
-        "total_usd": round(sum(r.get("cost_usd", 0.0) for r in rows), 6),
-        "running_or_unknown_usd": held,
-        "unreadable_lines": len(usage_log.damaged),
-        "by_program": {
-            prog: {
-                "calls": len(rs),
-                "usd": round(sum(x.get("cost_usd", 0.0) for x in rs), 6),
-                "input_tokens": sum(int(x.get("input_tokens", 0) or 0) for x in rs),
-                "output_tokens": sum(int(x.get("output_tokens", 0) or 0) for x in rs),
-            }
-            for prog, rs in sorted(by_prog.items())
-        },
-    }
-    print(json.dumps(payload, indent=2))
+    print(json.dumps(usage_log.report(args.month), indent=2, allow_nan=False))
     return 0
 
 
