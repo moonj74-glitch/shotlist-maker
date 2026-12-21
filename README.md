@@ -117,13 +117,19 @@ All options: `shotlist make --help`.
 - `--max-usd` (default $5.00): the most one run may spend.
 - `--monthly-cap` (default $150.00): stops when this month's spend in the shared usage log would pass it.
   The log counts both this program and the sync pitch kit.
-- Before every call it works out the most that call could cost and skips it if a cap would be passed,
-  so a run never goes over. After every call it logs the real tokens and cost to
-  `C:\Users\jason\.claude-credit-tools\usage.jsonl`.
+- Before every call it works out the most that call could cost and sets that much aside, or skips the call if a
+  cap would be passed. The most is on the high side on purpose (about $1.60 for a song that usually costs well
+  under $1): it counts the longest possible answer, twice if a fallback model may answer.
+- Afterwards it logs the real tokens and cost to `C:\Users\jason\.claude-credit-tools\usage.jsonl`, counting a
+  declined first try as well as the answer.
+- Both programs check and set money aside through the same file, so running them together can't pass the monthly
+  cap. Update both together: an older copy of either one doesn't see what the other has set aside.
+- If a call breaks off and its cost never comes back, the most it could have cost stays counted for the month
+  (`shotlist usage` shows it). The real figure is in the Claude Console.
+- A model with no listed price is refused. To use a newer one, add its published prices to `config.toml`.
 - Default model is Claude Opus 5.5 (`claude-opus-5-5`) at effort `high`. A typical song costs well
   under a dollar. Raise `--effort xhigh` for richer lists; it uses more credits.
-- If Claude declines a song, the API retries it on its default fallback model (`--no-fallbacks` turns
-  that off). A song that is still declined is logged and skipped.
+- If Claude declines a song, the API retries it on Claude Opus 5 (`--no-fallbacks` turns that off). A song that is still declined is logged and skipped.
 
 ## Running it in the background (Task Scheduler)
 

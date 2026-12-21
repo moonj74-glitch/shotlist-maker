@@ -17,7 +17,9 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -44,8 +46,23 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-sonnet-5": (2.00, 10.00, 2.50, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01),
 }
-# Unknown model: price it at the most expensive rate so caps stay safe.
-UNKNOWN_PRICE = (10.00, 50.00, 12.50, 1.00)
+# Which model may answer when the requested one declines. Named here, not left to the API's "default",
+# because the most a call can cost is only known when every model that might run is known and priced.
+# (Permitted pairs: platform.claude.com, "Fallback models".)
+FALLBACK_FOR = {
+    "claude-fable-5-2": "claude-opus-5",
+    "claude-fable-5-1": "claude-opus-5",
+    "claude-opus-5-5": "claude-opus-5",
+    "claude-opus-5": "claude-opus-4-8",
+    "claude-sonnet-5-5": "claude-sonnet-5",
+}
+IMAGE_TOKENS = 4784      # the most one image can use on the high-resolution models
+HIDDEN_TOKENS = 2000     # allowance for what the API adds to a structured-output request
+
+
+class PriceUnknown(Exception):
+    """No price is listed for a model, so what a call could cost can't be bounded."""
+
 
 def default_home() -> Path:
     """Where the shared config and usage log live (override with CLAUDE_CREDIT_TOOLS_HOME)."""
@@ -53,29 +70,62 @@ def default_home() -> Path:
 
 
 def price_for(model: str) -> tuple[float, float, float, float]:
-    return PRICES.get(model, UNKNOWN_PRICE)
+    """The listed price, also for a dated name like claude-opus-5-5-20260922. Never a guess."""
+    name = re.sub(r"-20\d{6}$", "", model or "")
+    if name not in PRICES:
+        raise PriceUnknown(
+            f"No price is listed for the model {model!r}, so there is no way to keep its calls inside your caps. "
+            f"Use a listed model ({', '.join(PRICES)}), or add its published prices to config.toml under [common.prices]."
+        )
+    return PRICES[name]
+
+
+def add_prices(cfg: dict) -> None:
+    """[common.prices] in config.toml: "model" = [input, output, cache write, cache read], USD per million tokens."""
+    prices = cfg.get("prices") or {}
+    if not isinstance(prices, dict):
+        raise SystemExit("config.toml: [common.prices] must be a list of models with their prices.")
+    for model, row in prices.items():
+        good = isinstance(row, list) and len(row) == 4 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0 for x in row)
+        if not good:
+            raise SystemExit(f'config.toml: the price for "{model}" must be four amounts above zero: '
+                             "[input, output, cache write, cache read], USD per million tokens.")
+        PRICES[model] = tuple(float(x) for x in row)
 
 
 def estimate_tokens(text: str) -> int:
-    """Rough token count for budgeting (about 3.5 characters per token, rounded up)."""
-    return int(len(text) / 3.5) + 50
+    """More tokens than this text can be: a token is at least one byte."""
+    return len(text.encode("utf-8", errors="replace")) + HIDDEN_TOKENS
 
 
-def worst_case_cost(model: str, input_text: str, max_tokens: int) -> float:
-    """Highest the call can cost: every input token uncached, every output token used."""
-    pin, pout, pcw, _ = price_for(model)
-    return (estimate_tokens(input_text) * max(pin, pcw) + max_tokens * pout) / 1_000_000
+def attempts(model: str, fallbacks: bool = True) -> list[str]:
+    """Every model that may run for one call, in order."""
+    second = FALLBACK_FOR.get(re.sub(r"-20\d{6}$", "", model)) if fallbacks else None
+    return [model] + ([second] if second else [])
+
+
+def worst_case_cost(model: str, input_text: str, max_tokens: int, fallbacks: bool = True, images: int = 0) -> float:
+    """The most one call can cost. Each model that may run is billed separately, at its own price, and a
+    model can decline after writing most of its answer: so add up every attempt at its full length."""
+    total = 0.0
+    for m in attempts(model, fallbacks):
+        pin, pout, pcw, _ = price_for(m)
+        total += (estimate_tokens(input_text) + IMAGE_TOKENS * images) * max(pin, pcw) + max_tokens * pout
+    return total / 1_000_000
 
 
 def cost_from_usage(model: str, usage: Any) -> float:
-    pin, pout, pcw, pcr = price_for(model)
-    g = lambda name: int(getattr(usage, name, 0) or 0)  # noqa: E731
-    return (
-        g("input_tokens") * pin
-        + g("output_tokens") * pout
-        + g("cache_creation_input_tokens") * pcw
-        + g("cache_read_input_tokens") * pcr
-    ) / 1_000_000
+    """What a call cost, counting every attempt. The top-level numbers cover only the attempt that answered;
+    usage.iterations has them all."""
+    parts = getattr(usage, "iterations", None) or [usage]
+    total = 0.0
+    for part in parts:
+        pin, pout, pcw, pcr = price_for(getattr(part, "model", None) or model)
+        g = lambda name: int(getattr(part, name, 0) or 0)  # noqa: E731,B023
+        total += (g("input_tokens") * pin + g("output_tokens") * pout
+                  + g("cache_creation_input_tokens") * pcw + g("cache_read_input_tokens") * pcr)
+    return total / 1_000_000
 
 
 # ---------------------------------------------------------------- config
@@ -98,17 +148,94 @@ def load_config(path: Optional[str], section: str) -> dict:
 
 # ---------------------------------------------------------------- usage log
 
+@contextmanager
+def _locked(path: Path, wait: float = 30.0):
+    """Hold a lock that every program sharing this usage log respects. The system drops it if a program dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a+b") as fh:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":  # pragma: no cover
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    raise BudgetExceeded("Another program has held the usage log for too long, so this month's "
+                                         "spend can't be checked. Nothing was sent.") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":  # pragma: no cover
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _patiently(step):
+    """Windows refuses to swap a file in the instant another program is reading it: try for a second or two."""
+    for _ in range(40):
+        try:
+            return step()
+        except PermissionError:
+            time.sleep(0.05)
+    return step()
+
+
 class UsageLog:
-    """Append-only JSON-lines record of every API call (one shared file for all tools)."""
+    """Append-only JSON-lines record of every API call (one shared file for all tools).
+
+    Beside it, '<name>.reserved.json' holds the most that calls still running could cost, and calls whose
+    outcome was never learned. Both count against the monthly cap."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self.reserved_path = self.path.with_name(self.path.name + ".reserved.json")
+        self._warned = 0
+
+    def locked(self):
+        return _locked(self.path)
 
     def append(self, record: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         record = {"time": _dt.datetime.now().isoformat(timespec="seconds"), **record}
-        with open(self.path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with open(self.path, "a+b") as fh:
+            lead = b""
+            if fh.seek(0, os.SEEK_END):  # after a line that was cut short, start a fresh one
+                fh.seek(-1, os.SEEK_END)
+                lead = b"" if fh.read(1) == b"\n" else b"\n"
+            fh.write(lead + json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n")
+
+    def reservations(self) -> dict[str, dict]:
+        """Raises BudgetExceeded if the file can't be read: then nobody knows what is still running."""
+        try:
+            raw = _patiently(lambda: self.reserved_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        try:
+            data = json.loads(raw)
+            for r in data.values():
+                if not math.isfinite(r["usd"]) or r["usd"] < 0 or not isinstance(r["time"], str):
+                    raise ValueError("usd")
+            return data
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise BudgetExceeded(
+                f"{self.reserved_path} can't be read, so this month's spend can't be checked. Check the real spend in "
+                "the Claude Console, then move that file away.") from None
+
+    def save_reservations(self, data: dict[str, dict]) -> None:
+        part = self.reserved_path.with_name(self.reserved_path.name + ".part")
+        part.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        _patiently(lambda: os.replace(part, self.reserved_path))
+
+    def reserved_spend(self, month: Optional[str] = None) -> float:
+        month = month or _dt.date.today().strftime("%Y-%m")
+        return round(sum(r["usd"] for r in self.reservations().values() if r["time"].startswith(month)), 6)
 
     def records(self) -> list[dict]:
         if not self.path.exists():
@@ -129,7 +256,8 @@ class UsageLog:
                     continue
                 r["cost_usd"] = cost
                 out.append(r)
-        if unreadable:
+        if unreadable > self._warned:
+            self._warned = unreadable
             log.warning("%d line(s) in the usage log can't be read, so this month's real spend may be higher than shown: %s",
                         unreadable, self.path)
         return out
@@ -150,6 +278,9 @@ class UsageLog:
             tin = sum(x.get("input_tokens", 0) for x in rs)
             tout = sum(x.get("output_tokens", 0) for x in rs)
             lines.append(f"  {prog}: {len(rs)} calls, ${cost:.2f}, {tin:,} input / {tout:,} output tokens")
+        held = self.reserved_spend(month)
+        if held:
+            lines.append(f"  Still running, or ended without a known cost: up to ${held:.2f} (counts against the monthly cap)")
         lines.append(f"  Total: ${sum(x.get('cost_usd', 0.0) for x in rows):.2f}")
         return "\n".join(lines)
 
@@ -166,28 +297,63 @@ class Budget:
     monthly_cap: float
     usage_log: UsageLog
     spent_this_run: float = 0.0
-    _month_start: float = field(default=-1.0)
+    stopped: str = ""  # set when a cost can no longer be bounded; no more calls this run
 
     def month_spent(self) -> float:
-        if self._month_start < 0:
-            self._month_start = self.usage_log.month_spend()
-        return self._month_start + self.spent_this_run
+        """Read fresh every time: other programs spend from the same month."""
+        return self.usage_log.month_spend() + self.usage_log.reserved_spend()
 
     def check(self, estimate: float, label: str) -> None:
+        if self.stopped:
+            raise BudgetExceeded(f"Skipping {label}: {self.stopped}")
         # "not <=" so that a cap that isn't a number (nan) blocks instead of letting everything through
         if not self.spent_this_run + estimate <= self.per_run_cap:
             raise BudgetExceeded(
                 f"Skipping {label}: this run has spent ${self.spent_this_run:.2f} and the next call could cost "
                 f"up to ${estimate:.2f}, over the per-run cap of ${self.per_run_cap:.2f}."
             )
-        if not self.month_spent() + estimate <= self.monthly_cap:
+        month = self.month_spent()
+        if not month + estimate <= self.monthly_cap:
             raise BudgetExceeded(
-                f"Skipping {label}: this month's logged spend is ${self.month_spent():.2f} and the next call could "
-                f"cost up to ${estimate:.2f}, over the monthly cap of ${self.monthly_cap:.2f}."
+                f"Skipping {label}: this month's spend, with calls still running, is ${month:.2f} and the next call "
+                f"could cost up to ${estimate:.2f}, over the monthly cap of ${self.monthly_cap:.2f}."
             )
 
-    def add(self, cost: float) -> None:
+    def reserve(self, estimate: float, label: str, program: str) -> str:
+        """Check the caps and set the money aside in one step, so two programs can't both use the last of it."""
+        with self.usage_log.locked():
+            self.check(estimate, label)
+            data = self.usage_log.reservations()
+            rid = uuid.uuid4().hex
+            data[rid] = {"time": _dt.datetime.now().isoformat(timespec="seconds"), "program": program, "item": label,
+                         "usd": estimate, "state": "running"}
+            self.usage_log.save_reservations(data)
+        return rid
+
+    def release(self, rid: str) -> None:
+        """The call was never carried out, so nothing was spent."""
+        with self.usage_log.locked():
+            data = self.usage_log.reservations()
+            data.pop(rid, None)
+            self.usage_log.save_reservations(data)
+
+    def hold(self, rid: str, estimate: float) -> None:
+        """The call may have been paid for but its cost never came back: keep counting the most it could be."""
+        self.spent_this_run += estimate
+        with self.usage_log.locked():
+            data = self.usage_log.reservations()
+            if rid in data:
+                data[rid]["state"] = "cost unknown"
+                self.usage_log.save_reservations(data)
+
+    def settle(self, rid: str, cost: float, record: dict) -> None:
+        """Log the real cost, then drop the reservation. If the log can't be written the reservation stays."""
         self.spent_this_run += cost
+        with self.usage_log.locked():
+            self.usage_log.append(record)
+            data = self.usage_log.reservations()
+            data.pop(rid, None)
+            self.usage_log.save_reservations(data)
 
 
 # ---------------------------------------------------------------- run lock
@@ -253,7 +419,22 @@ def make_client():
         raise MissingKeyError(
             f"{KEY_ENV} is not set. Run:  setx {KEY_ENV} \"your-key\"  in your own terminal, then open a new one."
         )
-    return anthropic.Anthropic(api_key=key, max_retries=4, timeout=900.0)
+    # No retries inside the library: each try could cost money, so generate_json makes them one at a time,
+    # each inside the caps.
+    return anthropic.Anthropic(api_key=key, max_retries=0, timeout=900.0)
+
+
+RETRIES = 4
+
+
+def _outcome(exc: Exception) -> tuple[bool, bool]:
+    """(surely cost nothing, worth another try) for a call that raised."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and status >= 400:
+        # Turned away before any work: too many requests, overloaded, or a request the API refused to run.
+        return status < 500 or status in (503, 529), status in (408, 409, 429) or status >= 500
+    never_sent = type(getattr(exc, "__cause__", None)).__name__ in ("ConnectError", "ConnectTimeout")
+    return never_sent, never_sent
 
 
 def generate_json(
@@ -270,15 +451,16 @@ def generate_json(
     max_tokens: int,
     images: Optional[list] = None,
 ) -> dict:
-    """One structured-output call. Checks the caps first, logs the real cost after.
+    """One structured-output call. Sets aside the most it could cost first, logs the real cost after.
 
     images: optional list of (media_type, base64_data) attached to the user message
-    (vision input such as existing storyboard images); budgeted at ~1500 tokens each.
+    (vision input such as existing storyboard images).
     """
-    estimate = worst_case_cost(settings.model, system + user + json.dumps(schema), max_tokens)
-    if images:
-        estimate += 1500 * len(images) * price_for(settings.model)[0] / 1_000_000
-    budget.check(estimate, label)
+    try:
+        estimate = worst_case_cost(settings.model, system + user + json.dumps(schema), max_tokens, settings.fallbacks,
+                                   len(images or []))
+    except PriceUnknown as exc:
+        raise BudgetExceeded(str(exc)) from None
 
     kwargs: dict[str, Any] = dict(
         model=settings.model,
@@ -290,33 +472,61 @@ def generate_json(
         thinking={"type": "adaptive"},
         output_config={"effort": settings.effort, "format": {"type": "json_schema", "schema": schema}},
     )
-    if settings.fallbacks:
+    others = attempts(settings.model, settings.fallbacks)[1:]
+    if others:
         kwargs["betas"] = [FALLBACK_BETA]
-        kwargs["fallbacks"] = "default"
+        kwargs["fallbacks"] = [{"model": m, "max_tokens": max_tokens} for m in others]
 
     started = time.time()
-    with client.beta.messages.stream(**kwargs) as stream:
-        msg = stream.get_final_message()
+    for turn in range(RETRIES + 1):
+        rid = budget.reserve(estimate, label, program)
+        try:
+            with client.beta.messages.stream(**kwargs) as stream:
+                msg = stream.get_final_message()
+            break
+        except BaseException as exc:  # also Ctrl+C: the call may already be under way
+            free, again = _outcome(exc) if isinstance(exc, Exception) else (False, False)
+            try:
+                if free:
+                    budget.release(rid)
+                else:
+                    log.warning("%s: the call ended without a cost, so up to $%.2f is counted for it.", label, estimate)
+                    budget.hold(rid, estimate)
+            except (OSError, BudgetExceeded) as err:  # what was set aside just stays counted
+                log.error("%s", err)
+            if not again or turn == RETRIES:
+                raise
+            log.info("%s: trying again (%s)", label, exc)
+            time.sleep(min(60, 2 ** turn))
 
     served_by = getattr(msg, "model", None) or settings.model
     usage = msg.usage
-    cost = cost_from_usage(served_by, usage)
-    budget.add(cost)
-    usage_log.append(
-        {
+    note = {}
+    try:
+        cost = cost_from_usage(served_by, usage)
+    except PriceUnknown:  # answered by a model nobody named: count the most that was set aside
+        cost, note = estimate, {"price_unknown": True}
+        budget.stopped = f"the last call was answered by {served_by}, which has no listed price."
+        log.error("%s was answered by %s, which has no listed price. Up to $%.2f is counted for it.", label, served_by, estimate)
+    tokens = getattr(usage, "iterations", None) or [usage]
+    count = lambda name: sum(int(getattr(t, name, 0) or 0) for t in tokens)  # noqa: E731
+    try:
+        budget.settle(rid, cost, {
             "program": program,
             "item": label,
             "model": served_by,
             "requested_model": settings.model,
             "stop_reason": msg.stop_reason,
-            "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
-            "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
-            "cache_write_tokens": int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
-            "cache_read_tokens": int(getattr(usage, "cache_read_input_tokens", 0) or 0),
+            "input_tokens": count("input_tokens"),
+            "output_tokens": count("output_tokens"),
+            "cache_write_tokens": count("cache_creation_input_tokens"),
+            "cache_read_tokens": count("cache_read_input_tokens"),
             "cost_usd": round(cost, 6),
             "seconds": round(time.time() - started, 1),
-        }
-    )
+            **note,
+        })
+    except (OSError, BudgetExceeded) as exc:  # the answer is paid for: keep it; the reservation still counts
+        log.error("%s: the cost ($%.4f) could not be logged, so $%.2f stays set aside: %s", label, cost, estimate, exc)
     log.info("%s: %s, $%.4f (run total $%.2f)", label, served_by, cost, budget.spent_this_run)
 
     if msg.stop_reason == "refusal":

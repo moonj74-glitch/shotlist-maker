@@ -165,7 +165,7 @@ def test_one_damaged_lyrics_file_does_not_stop_the_rest(songs, capsys):
 def test_songs_a_cap_stopped_are_all_listed(songs, capsys):
     for n in "ABC":
         (songs.folder / f"{n}.txt").write_text("words")
-    songs.run("--json", "--max-usd", "0.7")
+    songs.run("--json", "--max-usd", "1.6")
     report, st = statuses(capsys)
     assert [s for _, s in st] == ["written", "held", "not_started"]
 
@@ -241,3 +241,12 @@ def test_late_start_empty_list_and_impossible_seconds():
 
 def test_lyrics_with_fine_stamps_still_match_lip_sync_lines():
     assert render.check_content(SAMPLE, "[00:10.25]Death comes knocking, knocking") == []
+
+
+@pytest.mark.parametrize("args", [("--model", "claude-next-9"), ("--max-tokens", "0"), ("--max-tokens", "-5")])
+def test_a_call_that_cannot_be_priced_is_refused_even_as_a_dry_run(songs, args):
+    (songs.folder / "Song.txt").write_text("words")
+    for extra in ((), ("--dry-run",)):
+        with pytest.raises(SystemExit):
+            songs.run(*args, *extra)
+    assert songs.paid == 0

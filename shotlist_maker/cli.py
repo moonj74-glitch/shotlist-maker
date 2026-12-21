@@ -226,10 +226,18 @@ def _money(value, name: str) -> float:
 
 def cmd_make(args: argparse.Namespace) -> int:
     cfg = cc.load_config(args.config, "shotlist")
+    cc.add_prices(cfg)
     model = args.model or cfg.get("model", cc.DEFAULT_MODEL)
     effort = args.effort or cfg.get("effort", cc.DEFAULT_EFFORT)
     per_run = _money(args.max_usd if args.max_usd is not None else cfg.get("per_run_cap_usd", 5.0), "The per-run cap")
     monthly = _money(args.monthly_cap if args.monthly_cap is not None else cfg.get("monthly_cap_usd", 150.0), "The monthly cap")
+    if args.max_tokens < 1:
+        raise SystemExit(f"--max-tokens must be 1 or more, not {args.max_tokens}.")
+    try:
+        for m in cc.attempts(model, not args.no_fallbacks):
+            cc.price_for(m)
+    except cc.PriceUnknown as exc:
+        raise SystemExit(str(exc))
     if args.max_songs is not None and args.max_songs < 1:
         raise SystemExit(f"--max-songs must be 1 or more, not {args.max_songs}.")
     out_dir = Path(args.out or cfg.get("output_folder") or "Shot Lists")
@@ -297,9 +305,8 @@ def cmd_make(args: argparse.Namespace) -> int:
         total = 0.0
         for s in todo:
             n_imgs = len(find_storyboard_images(storyboards, s["title"])) if storyboards else 0
-            est = cc.worst_case_cost(model, system + build_user_prompt(s) + json.dumps(SCHEMA), args.max_tokens)
-            if n_imgs:
-                est += 1500 * n_imgs * cc.price_for(model)[0] / 1_000_000
+            est = cc.worst_case_cost(model, system + build_user_prompt(s) + json.dumps(SCHEMA), args.max_tokens,
+                                     not args.no_fallbacks, n_imgs)
             total += est
             report["songs"].append({"title": s["title"], "status": "planned", "max_usd": round(est, 4)})
             log.info("[dry run] %s: up to $%.2f (length %s%s)", s["title"], est, s["duration"] or "estimate",
@@ -471,6 +478,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
         "month": month,
         "calls": len(rows),
         "total_usd": round(sum(r.get("cost_usd", 0.0) for r in rows), 6),
+        "running_or_unknown_usd": usage_log.reserved_spend(month),
         "by_program": {
             prog: {
                 "calls": len(rs),

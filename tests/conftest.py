@@ -29,7 +29,7 @@ class FakeClient:
     def _stream(self, **kwargs):
         self.calls.append(kwargs)
         answer = self.answers.pop(0)
-        if isinstance(answer, Exception):
+        if isinstance(answer, BaseException):
             raise answer
         return FakeStream(answer)
 

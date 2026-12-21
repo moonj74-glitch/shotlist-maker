@@ -9,6 +9,10 @@ per_run_cap_usd = 5.00           # most one run may spend
 monthly_cap_usd = 150.00         # stop when this month's logged spend (both programs) would pass this
 # usage_log = 'C:\Users\jason\.claude-credit-tools\usage.jsonl'
 
+# Only for a model the programs don't know yet: its published prices, USD per million tokens.
+# [common.prices]
+# "model-name" = [4.00, 20.00, 5.00, 0.20]    # input, output, cache write, cache read
+
 [shotlist]
 # output_folder = 'C:\Users\jason\Dropbox\AAA - Music Videos\CLAUDE WORK\Shot Lists'
 # style = "hand-painted paper theatre, warm lamplight"

@@ -62,7 +62,7 @@ def test_folder_run_writes_docx_md_json_and_logs(tmp_path, home, monkeypatch):
     assert req["thinking"] == {"type": "adaptive"}
     assert req["output_config"]["effort"] == "high"
     assert req["output_config"]["format"]["type"] == "json_schema"
-    assert req["fallbacks"] == "default"
+    assert req["fallbacks"] == [{"model": "claude-opus-5", "max_tokens": 32000}]
     assert req["betas"] == ["server-side-fallback-2026-07-01"]
     assert req["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert "Make it feel like autumn." in req["messages"][0]["content"]
