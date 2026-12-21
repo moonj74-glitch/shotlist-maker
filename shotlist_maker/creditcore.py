@@ -166,7 +166,7 @@ def _locked(path: Path, wait: float = 30.0):
                 break
             except OSError:
                 if time.monotonic() > end:
-                    raise BudgetExceeded("Another program has held the usage log for too long, so this month's "
+                    raise LedgerUnreadable("Another program has held the usage log for too long, so this month's "
                                          "spend can't be checked. Nothing was sent.") from None
                 time.sleep(0.05)
         try:
@@ -187,15 +187,31 @@ def _patiently(step):
     return step()
 
 
+# The first Draft Stills wrote a call it had no price for like this, with cost_usd empty. Those old lines are valid.
+_OLD_ESTIMATE = re.compile(r"ESTIMATE \$([0-9]+(?:\.[0-9]+)?)(?:\s+\(model price DO NOT KNOW[^)]*\))?")
+
+
 def _charge(row: dict) -> float:
     """What one line counts for. A program that never learned a call's cost leaves cost_usd empty and writes the
-    most it could be as cap_charge_usd; that amount counts, not zero. Raises ValueError if neither is there."""
-    amounts = [float(row[k]) for k in ("cost_usd", "cap_charge_usd") if row.get(k) is not None]
+    most it could be as cap_charge_usd; that amount counts, not zero. Raises ValueError if any amount given is not a
+    real number, or if there is none."""
+    amounts = [row[k] for k in ("cost_usd", "cap_charge_usd") if row.get(k) is not None]
     if not amounts and row.get("estimated_cost_usd") is not None:
-        amounts = [float(row["estimated_cost_usd"])]
-    if not amounts or not all(math.isfinite(a) and a >= 0 for a in amounts):
+        amounts = [row["estimated_cost_usd"]]
+    if not amounts and (old := _OLD_ESTIMATE.fullmatch(str(row.get("cost_basis") or ""))):
+        amounts = [float(old[1]) or None]
+    for a in amounts:
+        if isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a) or a < 0:
+            raise ValueError("not an amount")
+    if not amounts:
         raise ValueError("no usable cost")
-    return max(amounts)
+    return float(max(amounts))
+
+
+def _check_time(row: dict) -> None:
+    """Raises ValueError if nobody can tell which month a line belongs to."""
+    if not isinstance(row.get("time"), str) or _dt.datetime.fromisoformat(row["time"]).strftime("%Y-%m") != row["time"][:7]:
+        raise ValueError("no usable time")
 
 
 class UsageLog:
@@ -207,6 +223,7 @@ class UsageLog:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.reserved_path = self.path.with_name(self.path.name + ".reserved.json")
+        self.damaged: list[int] = []  # line numbers that couldn't be read, from the last look
         self._warned = 0
 
     def locked(self):
@@ -235,7 +252,7 @@ class UsageLog:
                     raise ValueError("usd")
             return data
         except (ValueError, TypeError, KeyError, AttributeError):
-            raise BudgetExceeded(
+            raise LedgerUnreadable(
                 f"{self.reserved_path} can't be read, so this month's spend can't be checked. Check the real spend in "
                 "the Claude Console, then move that file away.") from None
 
@@ -249,35 +266,49 @@ class UsageLog:
         return round(sum(r["usd"] for r in self.reservations().values() if r["time"].startswith(month)), 6)
 
     def records(self) -> list[dict]:
-        if not self.path.exists():
+        """Each call once, with cost_usd as the amount that counts against the cap (see _charge). Lines that can't be
+        read, priced or dated are left out and listed in self.damaged: fine for a report, never for deciding to spend."""
+        self.damaged = []
+        try:
+            lines = _patiently(lambda: self.path.read_text(encoding="utf-8", errors="replace")).split("\n")
+        except FileNotFoundError:
             return []
-        """Each call once, with cost_usd as the amount that counts against the cap (see _charge)."""
         rows: dict[Any, dict] = {}
-        unreadable = 0
-        with open(self.path, encoding="utf-8", errors="replace") as fh:
-            for n, line in enumerate(fh):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                    r["cost_usd"] = _charge(r)
-                except (ValueError, TypeError, AttributeError):
-                    unreadable += 1
-                    continue
-                # Draft Stills writes a line before each call and another after: the later one stands
-                key = r.get("intent_id") if isinstance(r.get("intent_id"), str) and r["intent_id"] else n
-                rows.pop(key, None)
-                rows[key] = r
-        if unreadable > self._warned:
-            self._warned = unreadable
+        for n, line in enumerate(lines, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+                r["cost_usd"] = _charge(r)
+                _check_time(r)
+            except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                self.damaged.append(n)
+                continue
+            # Draft Stills writes a line before each call and another after: the later one stands
+            key = r.get("intent_id") if isinstance(r.get("intent_id"), str) and r["intent_id"].strip() else n
+            rows.pop(key, None)
+            rows[key] = r
+        if len(self.damaged) > self._warned:
+            self._warned = len(self.damaged)
             log.warning("%d line(s) in the usage log can't be read, so this month's real spend may be higher than shown: %s",
-                        unreadable, self.path)
+                        len(self.damaged), self.path)
         return list(rows.values())
 
     def month_spend(self, month: Optional[str] = None) -> float:
+        """Raises LedgerUnreadable if any line can't be read, priced or dated: it could be a call nobody has counted."""
         month = month or _dt.date.today().strftime("%Y-%m")
-        return round(sum(r.get("cost_usd", 0.0) for r in self.records() if str(r.get("time", "")).startswith(month)), 6)
+        try:
+            rows = self.records()
+        except OSError as exc:
+            raise LedgerUnreadable(f"{self.path} can't be opened, so this month's spend can't be checked: {exc}") from None
+        if self.damaged:
+            more = f" and {len(self.damaged) - 1} more" if len(self.damaged) > 1 else ""
+            raise LedgerUnreadable(
+                f"Line {self.damaged[0]}{more} of {self.path} can't be read, priced or dated, so this month's spend can't "
+                "be checked and no paid call will be made. Check the real spend in the Claude Console, keep a copy of the "
+                "file, then correct that line. Every other line is fine as it is.")
+        return round(sum(r["cost_usd"] for r in rows if r["time"].startswith(month)), 6)
 
     def summary(self, month: Optional[str] = None) -> str:
         month = month or _dt.date.today().strftime("%Y-%m")
@@ -291,10 +322,17 @@ class UsageLog:
             tin = sum(x.get("input_tokens", 0) for x in rs)
             tout = sum(x.get("output_tokens", 0) for x in rs)
             lines.append(f"  {prog}: {len(rs)} calls, ${cost:.2f}, {tin:,} input / {tout:,} output tokens")
-        held = self.reserved_spend(month)
+        try:
+            held = self.reserved_spend(month)
+        except LedgerUnreadable as exc:
+            held = 0
+            lines.append(f"  {exc}")
         if held:
             lines.append(f"  Still running, or ended without a known cost: up to ${held:.2f} (counts against the monthly cap)")
         lines.append(f"  Total: ${sum(x.get('cost_usd', 0.0) for x in rows):.2f}")
+        if self.damaged:
+            lines.append(f"  The real total may be higher: {len(self.damaged)} line(s) can't be read (the first is line "
+                         f"{self.damaged[0]}). Paid runs are refused until that is put right.")
         return "\n".join(lines)
 
 
@@ -302,6 +340,10 @@ class UsageLog:
 
 class BudgetExceeded(Exception):
     pass
+
+
+class LedgerUnreadable(BudgetExceeded):
+    """The month's spend can't be known, so nothing may be spent. Not the same as reaching a cap."""
 
 
 @dataclass
@@ -315,6 +357,13 @@ class Budget:
     def month_spent(self) -> float:
         """Read fresh every time: other programs spend from the same month."""
         return self.usage_log.month_spend() + self.usage_log.reserved_spend()
+
+    def month_report(self) -> dict:
+        """The month for a report. If it can't be known it says so, instead of stopping the report."""
+        try:
+            return {"month_usd": round(self.month_spent(), 6)}
+        except LedgerUnreadable as exc:
+            return {"month_usd": None, "month_error": str(exc)}
 
     def check(self, estimate: float, label: str) -> None:
         if self.stopped:

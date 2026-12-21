@@ -88,8 +88,10 @@ def test_damaged_usage_lines_are_reported_and_the_rest_still_count(home, caplog)
     with open(log.path, "a") as fh:
         fh.write('[1]\n{"time": "x", "cost_usd": NaN}\n{"cost_usd": "lots"}\n{"cut sho\n')
     with caplog.at_level("WARNING"):
-        assert log.month_spend() == 2.5
+        assert [r["cost_usd"] for r in log.records()] == [2.5]
     assert "4 line(s)" in caplog.text
+    with pytest.raises(cc.LedgerUnreadable, match="Line 2 and 3 more"):  # a report may go on; spending may not
+        log.month_spend()
 
 
 @pytest.mark.parametrize("flag", ["--title", "--audio", "--duration", "--bpm"])

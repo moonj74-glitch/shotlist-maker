@@ -257,7 +257,7 @@ def test_a_stuck_lock_stops_spending(log, monkeypatch):
 def test_a_line_cut_short_does_not_swallow_the_next(log):
     log.path.write_text('{"cost_usd": 1')
     log.append({"program": "a", "cost_usd": 2.0})
-    assert log.month_spend() == 2.0
+    assert [r["cost_usd"] for r in log.records()] == [2.0]
 
 
 def test_the_ledger_keeps_its_old_shape(log):

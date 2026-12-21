@@ -126,6 +126,9 @@ All options: `shotlist make --help`.
   cap. Update both together: an older copy of either one doesn't see what the other has set aside.
 - If a call breaks off and its cost never comes back, the most it could have cost stays counted for the month
   (`shotlist usage` shows it). The real figure is in the Claude Console.
+- If a line in the usage log can't be read, priced or dated, no paid call is made and the message names the line. A
+  damaged line could be a call nobody has counted. Check the real spend in the Claude Console, keep a copy of the
+  file, then correct that line. The programs never change or clear the log themselves. Reports still work.
 - A model with no listed price is refused. To use a newer one, add its published prices to `config.toml`.
 - Default model is Claude Opus 5.5 (`claude-opus-5-5`) at effort `high`. A typical song costs well
   under a dollar. Raise `--effort xhigh` for richer lists; it uses more credits.
