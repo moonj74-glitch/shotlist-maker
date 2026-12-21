@@ -18,7 +18,8 @@ In `<output folder>\<Song Title>\`:
 - `<Song Title> - Shot List - Prompts.csv` (one row per shot: times, lyric line, image / end-frame /
   motion prompts, and the file name to save each result under, for copying prompts into Dreamina or Kling)
 
-Nothing is overwritten. Running a song again with `--force` writes `... Shot List v2.docx`.
+Nothing is overwritten, including a Word file you've edited after its `.json` was moved or deleted. Running a
+song again with `--force` writes `... Shot List v2.docx`.
 
 The shot list also flags timing gaps and overlaps, hero shots longer than 10 seconds, and anything an
 image or video model is likely to refuse (main-subject toy minifigures, military content). The program
@@ -66,7 +67,8 @@ shotlist make --folder "C:\Users\jason\Dropbox\AAA - Music Videos\Songs to Story
 
 In the folder, each song is a lyrics file (`.txt`, `.docx`, `.md`, or a timed `.lrc`). Put the audio
 next to it with the same name (`Song.mp3`, `.wav`, `.m4a`, `.flac`) and the exact length is read from
-it. Put notes in `Song.notes.txt` (style, story idea, characters, what to avoid).
+it. If the same song is there twice (`Song.txt` and `Song.lrc`), only the first is used, so it isn't paid for
+twice. Put notes in `Song.notes.txt` (style, story idea, characters, what to avoid).
 
 One song with options:
 
@@ -103,8 +105,10 @@ node music-video.js rough-cut --shotlist "Song - Shot List.json" --media "that f
 ```
 
 For scripts and AI agents (Vibe, GPT): add `--json` to `make`, `check`, `export` or `usage`. Standard output is
-then one JSON object (for `make`: each song's status, files written, warnings and the spend); the log
-stays on standard error.
+then one JSON object, also when the command is refused (for `make`: each song's status, files written, warnings
+and the spend). A song's status is `planned`, `written`, `partly_written`, `failed`, `held` (a spending cap),
+`not_started` or `skipped`; `partly_written` means the `.json` is safe but another file couldn't be made. The log
+goes to standard error.
 
 All options: `shotlist make --help`.
 

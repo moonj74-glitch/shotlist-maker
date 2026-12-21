@@ -8,9 +8,11 @@ stands on its own.
 """
 from __future__ import annotations
 
+import codecs
 import datetime as _dt
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -111,15 +113,25 @@ class UsageLog:
     def records(self) -> list[dict]:
         if not self.path.exists():
             return []
-        out = []
-        with open(self.path, encoding="utf-8") as fh:
+        out, unreadable = [], 0
+        with open(self.path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                    cost = float(r.get("cost_usd") or 0.0)
+                    if not math.isfinite(cost) or cost < 0:
+                        raise ValueError("cost")
+                except (ValueError, TypeError, AttributeError):
+                    unreadable += 1
+                    continue
+                r["cost_usd"] = cost
+                out.append(r)
+        if unreadable:
+            log.warning("%d line(s) in the usage log can't be read, so this month's real spend may be higher than shown: %s",
+                        unreadable, self.path)
         return out
 
     def month_spend(self, month: Optional[str] = None) -> float:
@@ -162,12 +174,13 @@ class Budget:
         return self._month_start + self.spent_this_run
 
     def check(self, estimate: float, label: str) -> None:
-        if self.spent_this_run + estimate > self.per_run_cap:
+        # "not <=" so that a cap that isn't a number (nan) blocks instead of letting everything through
+        if not self.spent_this_run + estimate <= self.per_run_cap:
             raise BudgetExceeded(
                 f"Skipping {label}: this run has spent ${self.spent_this_run:.2f} and the next call could cost "
                 f"up to ${estimate:.2f}, over the per-run cap of ${self.per_run_cap:.2f}."
             )
-        if self.month_spent() + estimate > self.monthly_cap:
+        if not self.month_spent() + estimate <= self.monthly_cap:
             raise BudgetExceeded(
                 f"Skipping {label}: this month's logged spend is ${self.month_spent():.2f} and the next call could "
                 f"cost up to ${estimate:.2f}, over the monthly cap of ${self.monthly_cap:.2f}."
@@ -332,6 +345,8 @@ def read_text_any(path: Path) -> str:
 
         return "\n".join(p.text for p in docx.Document(str(path)).paragraphs).strip()
     raw = path.read_bytes()
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):  # Notepad's "Unicode"
+        return raw.decode("utf-16", errors="replace").strip()
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
             return raw.decode(enc).strip()

@@ -22,12 +22,30 @@ def all_shots(data: dict) -> list[dict]:
     return [s for sec in data.get("sections", []) for s in sec.get("shots", [])]
 
 
+def shape_problem(data) -> Optional[str]:
+    """Why this isn't a shot list, or None if it is one."""
+    if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
+        return "no sections"
+    for i, sec in enumerate(data["sections"], 1):
+        if not isinstance(sec, dict) or not isinstance(sec.get("shots"), list):
+            return f"section {i} has no list of shots"
+        if not all(isinstance(s, dict) for s in sec["shots"]):
+            return f"section {i} has something that isn't a shot"
+    return None
+
+
+def _shot_time(value) -> Optional[float]:
+    """m:ss with seconds under 60, so 0:75 is reported instead of quietly read as 1:15."""
+    m = re.fullmatch(r"\s*\d+:(\d{1,2})(?:\.\d+)?\s*", str(value or ""))
+    return parse_time(value) if m and int(m.group(1)) < 60 else None
+
+
 def check_timing(data: dict, duration: Optional[float]) -> list[str]:
     """Plain-language warnings about gaps, overlaps and shots past the end of the song."""
     warnings: list[str] = []
     prev_end: Optional[float] = None
-    for shot in all_shots(data):
-        start, end = parse_time(shot.get("start")), parse_time(shot.get("end"))
+    for i, shot in enumerate(all_shots(data)):
+        start, end = _shot_time(shot.get("start")), _shot_time(shot.get("end"))
         label = f"Shot {shot.get('shot')}"
         if start is None or end is None:
             warnings.append(f"{label}: time not in m:ss form ({shot.get('start')} to {shot.get('end')}).")
@@ -36,7 +54,10 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
             warnings.append(f"{label}: ends at or before it starts ({shot['start']} to {shot['end']}).")
         elif end - start < 1.0:
             warnings.append(f"{label}: runs only {end - start:.1f}s; too short to cut (stills are 2-6s).")
-        if prev_end is not None:
+        if prev_end is None:
+            if i == 0 and start > 0.5:
+                warnings.append(f"{label}: is the first shot but starts at {shot['start']}; nothing covers the song before it.")
+        else:
             if start > prev_end + 0.5:
                 warnings.append(f"{label}: gap of {start - prev_end:.0f}s before it.")
             elif start < prev_end - 0.5:
@@ -44,6 +65,8 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
         if shot.get("kind") == "hero_motion" and end - start > 10.5:
             warnings.append(f"{label}: hero motion shot runs {end - start:.0f}s; generators make 5-10s clips.")
         prev_end = end
+    if prev_end is None and not warnings:
+        warnings.append("There are no shots in this list.")
     if duration and prev_end is not None:
         if prev_end > duration + 1:
             warnings.append(f"The last shot ends at {fmt_time(prev_end)}, after the song ends ({fmt_time(duration)}).")
@@ -54,7 +77,7 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
 
 def _words(text: str) -> str:
     """Lowercase words only, so 'Don’t' and "don't," compare equal; [m:ss] stamps dropped."""
-    return " ".join(re.sub(r"[\W_]+", " ", re.sub(r"\[\d+:\d{2}\]", " ", text or "").lower()).split())
+    return " ".join(re.sub(r"[\W_]+", " ", re.sub(r"\[\d+:\d{1,2}(?:[.:]\d+)?\]", " ", text or "").lower()).split())
 
 
 def check_content(data: dict, lyrics: Optional[str] = None) -> list[str]:
@@ -152,7 +175,7 @@ def to_prompt_csv(data: dict, path: Path) -> None:
     """One row per shot with its prompts and the file names the animator's rough-cut matches
     ("S007.png", "S007 clip.mp4"). End frames go in an "End Frames" subfolder, because a second
     S007 image beside the start frame would be read as part of the same shot."""
-    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+    with open(path, "x", newline="", encoding="utf-8-sig") as fh:
         w = csv.DictWriter(fh, fieldnames=PROMPT_COLUMNS)
         w.writeheader()
         for sec in data.get("sections", []):
@@ -183,10 +206,23 @@ def _repeat_header(row) -> None:
     row._tr.get_or_add_trPr().append(el)
 
 
+def _printable(value):
+    """Word files can't hold control characters; drop them rather than lose the whole document."""
+    if isinstance(value, str):
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", value)
+    if isinstance(value, list):
+        return [_printable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _printable(v) for k, v in value.items()}
+    return value
+
+
 def to_docx(data: dict, meta: dict, warnings: list[str], path: Path) -> None:
     import docx
     from docx.enum.section import WD_ORIENT
     from docx.shared import Inches, Pt
+
+    data, warnings = _printable(data), _printable(warnings)
 
     doc = docx.Document()
     sec = doc.sections[0]

@@ -11,6 +11,8 @@ import base64
 import datetime as _dt
 import json
 import logging
+import math
+import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -18,29 +20,58 @@ from typing import Optional
 from . import __version__
 from . import creditcore as cc
 from .pipeline import DEFAULT_PIPELINE, SCHEMA, SYSTEM_PROMPT, build_user_prompt
-from .render import all_shots, check_content, check_timing, counts, to_docx, to_markdown, to_prompt_csv
+from .render import (all_shots, check_content, check_timing, counts, shape_problem, to_docx, to_markdown,
+                     to_prompt_csv)
 
 PROGRAM = "shotlist-maker"
 log = logging.getLogger(PROGRAM)
 
-_LRC = re.compile(r"\[(\d+):(\d{1,2})(?:[.:]\d+)?\]")
+_LRC = re.compile(r"\s*\[(\d+):(\d{1,2})(?:[.:](\d+))?\]")
+_LRC_WORD = re.compile(r"<\d+:\d{1,2}(?:[.:]\d+)?>")
+_LRC_OFFSET = re.compile(r"\s*\[offset:\s*([+-]?\d+)\s*\]\s*", re.I)
 
 
 def lrc_to_lyrics(text: str) -> tuple[str, bool]:
-    """Keep timed-lyric stamps as [m:ss]; drop LRC tag lines like [ar:...]."""
-    lines, timed = [], False
+    """Keep timed-lyric stamps as [m:ss], to the nearest second; drop LRC tag lines like [ar:...].
+
+    [offset:ms] moves every stamp (a plus sign means the words come sooner), a line stamped more than
+    once ([0:20][1:30]Chorus) is written out at each time, and per-word stamps are removed."""
+    offset = 0.0
+    stamped = False
+    pending: list[str] = []  # unstamped lines stay just before the stamped line that follows them
+    order: list[tuple[float, list[str], str]] = []
     for line in text.splitlines():
+        m = _LRC_OFFSET.fullmatch(line)
+        if m:
+            offset = int(m.group(1)) / 1000
+            continue
         if re.fullmatch(r"\s*\[[a-zA-Z]+:.*\]\s*", line):
             continue
-        new = _LRC.sub(lambda m: f"[{int(m.group(1))}:{int(m.group(2)):02d}] ", line)
-        timed = timed or new != line
-        lines.append(new.strip())
-    return "\n".join(lines).strip(), timed
+        times, pos = [], 0
+        while m := _LRC.match(line, pos):
+            times.append(int(m.group(1)) * 60 + int(m.group(2)) + float("0." + (m.group(3) or "0")))
+            pos = m.end()
+        words = re.sub(r"\s+", " ", _LRC_WORD.sub(" ", line[pos:])).strip()
+        if not times:
+            pending.append(words)
+            continue
+        stamped = True
+        for t in times:
+            order.append((t, pending, words))
+            pending = []
+    if not stamped:
+        return "\n".join(pending).strip(), False
+    out: list[str] = []
+    for t, before, words in sorted(order, key=lambda x: x[0]):
+        s = math.ceil(max(0.0, t - offset - 0.5))
+        out += before + [f"[{s // 60}:{s % 60:02d}] {words}".strip()]
+    return "\n".join(out + pending).strip(), True
 
 
 def find_sidecar(lyrics_path: Path, exts: set[str]) -> Optional[Path]:
-    for p in sorted(lyrics_path.parent.glob(lyrics_path.stem + ".*")):
-        if p.suffix.lower() in exts and p != lyrics_path:
+    """The file with exactly the same name but another ending ('Song.mp3', not 'Song.demo.mp3')."""
+    for p in sorted(lyrics_path.parent.iterdir()):
+        if p.suffix.lower() in exts and p != lyrics_path and p.stem.casefold() == lyrics_path.stem.casefold():
             return p
     return None
 
@@ -84,6 +115,8 @@ def load_song(path: Path, args: argparse.Namespace, single: bool) -> dict:
         notes.append(cc.read_text_any(Path(args.notes_file)))
 
     duration = None
+    if single and args.audio and not Path(args.audio).is_file():
+        raise SystemExit(f"Audio file not found: {args.audio}")
     audio = Path(args.audio) if (single and args.audio) else find_sidecar(path, cc.AUDIO_EXTS)
     if audio and audio.exists():
         duration = cc.audio_duration_seconds(audio)
@@ -112,7 +145,7 @@ def collect_inputs(args: argparse.Namespace) -> list[Path]:
         if not folder.is_dir():
             raise SystemExit(f"Folder not found: {folder}")
         for p in sorted(folder.iterdir()):
-            if p.suffix.lower() in cc.LYRIC_EXTS and not p.name.lower().endswith(".notes.txt") and not p.name.startswith("~$"):
+            if p.suffix.lower() in cc.LYRIC_EXTS and not p.stem.lower().endswith(".notes") and not p.name.startswith("~$"):
                 paths.append(p)
     missing = [str(p) for p in paths if not p.exists()]
     if missing:
@@ -124,15 +157,40 @@ def collect_inputs(args: argparse.Namespace) -> list[Path]:
 
 def already_done(out_dir: Path, title: str) -> bool:
     folder = out_dir / cc.safe_name(title)
-    return folder.is_dir() and any(folder.glob(f"{cc.safe_name(title)} - Shot List*.json"))
+    start = f"{cc.safe_name(title)} - Shot List".casefold()  # compared as text: a title may hold [ ]
+    return folder.is_dir() and any(p.suffix.lower() == ".json" and p.name.casefold().startswith(start)
+                                   for p in folder.iterdir())
 
 
-def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[list[Path], list[str]]:
+def _next_base(folder: Path, stem: str) -> Path:
+    """The first 'Stem', 'Stem v2'... that none of the four files is using, so an edited Word file is
+    safe even if the .json beside it has gone."""
+    n = 1
+    while True:
+        name = stem if n == 1 else f"{stem} v{n}"
+        if not any((folder / (name + tail)).exists() for tail in (".json", ".md", ".docx", " - Prompts.csv")):
+            return folder / name
+        n += 1
+
+
+def _write_new(path: Path, text: str) -> None:
+    """Write all of a new file or none of it, never over an existing one."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(text, encoding="utf-8")
+    if path.exists():
+        raise FileExistsError(f"{path} already exists")
+    os.replace(part, path)
+
+
+def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[list[Path], list[str], list[str]]:
+    """Returns the files written, the warnings about the shot list, and any files that couldn't be written.
+
+    The .json (the answer that was paid for) goes first; trouble with one of the others doesn't lose it."""
     folder = out_dir / cc.safe_name(song["title"])
     folder.mkdir(parents=True, exist_ok=True)
     stem = f"{cc.safe_name(song['title'])} - Shot List"
-    json_path = cc.next_version_path(folder, stem, ".json")
-    base = json_path.with_suffix("")
+    base = _next_base(folder, stem)
+    json_path = base.with_name(base.name + ".json")
     meta = {
         "title": song["title"],
         "made": _dt.date.today().isoformat(),
@@ -140,22 +198,40 @@ def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[li
         "duration_text": song["duration"] or "estimated (no audio given)",
     }
     warnings = check_timing(data, song.get("duration_seconds")) + check_content(data, song.get("lyrics"))
-    json_path.write_text(json.dumps({"meta": meta, "warnings": warnings, "shot_list": data}, indent=2, ensure_ascii=False), encoding="utf-8")
-    md_path = base.with_name(base.name + ".md")
-    md_path.write_text(to_markdown(data, meta, warnings), encoding="utf-8")
-    docx_path = base.with_name(base.name + ".docx")
-    to_docx(data, meta, warnings, docx_path)
-    csv_path = base.with_name(base.name + " - Prompts.csv")
-    to_prompt_csv(data, csv_path)
-    return [docx_path, md_path, json_path, csv_path], warnings
+    _write_new(json_path, json.dumps({"meta": meta, "warnings": warnings, "shot_list": data}, indent=2, ensure_ascii=False))
+    written, problems = [json_path], []
+    for tail, write in (
+        (".docx", lambda p: to_docx(data, meta, warnings, p)),
+        (".md", lambda p: _write_new(p, to_markdown(data, meta, warnings))),
+        (" - Prompts.csv", lambda p: to_prompt_csv(data, p)),
+    ):
+        path = base.with_name(base.name + tail)
+        try:
+            write(path)
+            written.append(path)
+        except Exception as exc:
+            problems.append(f"{path.name} could not be written ({exc}). The shot list itself is safe in {json_path.name}.")
+    return written, warnings, problems
+
+
+def _money(value, name: str) -> float:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        n = math.nan
+    if not math.isfinite(n) or n < 0:
+        raise SystemExit(f"{name} must be an amount in dollars like 5.00, not {value!r}.")
+    return n
 
 
 def cmd_make(args: argparse.Namespace) -> int:
     cfg = cc.load_config(args.config, "shotlist")
     model = args.model or cfg.get("model", cc.DEFAULT_MODEL)
     effort = args.effort or cfg.get("effort", cc.DEFAULT_EFFORT)
-    per_run = float(args.max_usd if args.max_usd is not None else cfg.get("per_run_cap_usd", 5.0))
-    monthly = float(args.monthly_cap if args.monthly_cap is not None else cfg.get("monthly_cap_usd", 150.0))
+    per_run = _money(args.max_usd if args.max_usd is not None else cfg.get("per_run_cap_usd", 5.0), "The per-run cap")
+    monthly = _money(args.monthly_cap if args.monthly_cap is not None else cfg.get("monthly_cap_usd", 150.0), "The monthly cap")
+    if args.max_songs is not None and args.max_songs < 1:
+        raise SystemExit(f"--max-songs must be 1 or more, not {args.max_songs}.")
     out_dir = Path(args.out or cfg.get("output_folder") or "Shot Lists")
     usage_log = cc.UsageLog(Path(cfg.get("usage_log") or cc.default_home() / "usage.jsonl"))
     log_file = Path(args.log_file) if args.log_file else out_dir / "shotlist-run.log"
@@ -181,11 +257,36 @@ def cmd_make(args: argparse.Namespace) -> int:
 
     paths = collect_inputs(args)
     single = len(paths) == 1 and not args.folder
-    songs = [load_song(p, args, single) for p in paths]
+    one_only = [f"--{n}" for n in ("title", "audio", "duration", "bpm") if getattr(args, n) is not None]
+    if one_only and not single:
+        raise SystemExit(f"{', '.join(one_only)} only work with one lyrics file at a time, not a folder or several songs.")
+    songs, failures = [], 0
+    using: dict[str, str] = {}
+    for p in paths:
+        try:
+            s = load_song(p, args, single)
+        except Exception as exc:  # one damaged file shouldn't stop the others
+            log.error("%s can't be read: %s", p, exc)
+            report["songs"].append({"title": p.stem, "status": "failed", "error": f"{p.name} can't be read: {exc}"})
+            failures += 1
+            continue
+        key = cc.safe_name(s["title"]).casefold()
+        if key in using:  # Song.txt beside Song.lrc: one song, so don't pay for it twice
+            log.warning("%s has the same title as %s; only the first is used.", p.name, using[key])
+            report["songs"].append({"title": s["title"], "status": "skipped",
+                                    "error": f"{p.name} has the same title as {using[key]}, which is used instead"})
+            continue
+        using[key] = p.name
+        songs.append(s)
     todo = [s for s in songs if args.force or not already_done(out_dir, s["title"])]
     skipped = len(songs) - len(todo)
+    for s in todo[args.max_songs:] if args.max_songs else []:
+        report["songs"].append({"title": s["title"], "status": "not_started", "error": "--max-songs reached"})
     if args.max_songs:
         todo = todo[: args.max_songs]
+    for s in todo:
+        if not s["lyrics"].strip():
+            log.warning("%s has no words in it, so it will be treated as an instrumental.", s["source"])
     report["already_done"] = skipped
     log.info("shotlist-maker %s: %d song(s) to do, %d already done, model %s, effort %s", __version__, len(todo), skipped, model, effort)
 
@@ -205,12 +306,15 @@ def cmd_make(args: argparse.Namespace) -> int:
                      f", {n_imgs} storyboard image(s)" if n_imgs else "")
         log.info("[dry run] Up to $%.2f for %d song(s). Month so far: $%.2f of $%.2f cap. Per-run cap $%.2f. Nothing was sent.",
                  total, len(todo), budget.month_spent(), monthly, per_run)
+        if total > per_run or budget.month_spent() + total > monthly:
+            log.warning("[dry run] That could pass a cap, so a real run may stop before the last song.")
+            report["may_stop_at_cap"] = True
         report.update(max_usd_total=round(total, 4), month_usd=round(budget.month_spent(), 6), monthly_cap_usd=monthly)
-        return finish(0)
+        return finish(1 if failures else 0)
 
     if not todo:
         log.info("Nothing new to do.")
-        return finish(0)
+        return finish(1 if failures else 0)
 
     budget = cc.Budget(per_run, monthly, usage_log)
     settings = cc.CallSettings(model=model, effort=effort, fallbacks=not args.no_fallbacks)
@@ -220,9 +324,11 @@ def cmd_make(args: argparse.Namespace) -> int:
         log.error(str(e))
         report["error"] = str(e)
         return finish(2)
-    failures = 0
     with cc.RunLock(out_dir):
-        for s in todo:
+        for i, s in enumerate(todo):
+            if not args.force and already_done(out_dir, s["title"]):  # another run finished it meanwhile
+                report["already_done"] += 1
+                continue
             try:
                 user = build_user_prompt(s)
                 imgs = load_storyboard_images(storyboards, s["title"]) if storyboards else []
@@ -238,6 +344,8 @@ def cmd_make(args: argparse.Namespace) -> int:
             except cc.BudgetExceeded as exc:
                 log.warning("%s", exc)
                 report["songs"].append({"title": s["title"], "status": "held", "error": str(exc)})
+                for later in todo[i + 1:]:
+                    report["songs"].append({"title": later["title"], "status": "not_started", "error": "a spending cap was reached"})
                 break
             except cc.ClaudeCallError as exc:
                 log.error("%s", exc)
@@ -248,15 +356,33 @@ def cmd_make(args: argparse.Namespace) -> int:
                 report["songs"].append({"title": s["title"], "status": "failed", "error": str(exc)})
                 if _fatal(exc):
                     log.error("Stopping: %s", exc)
+                    for later in todo[i + 1:]:
+                        report["songs"].append({"title": later["title"], "status": "not_started", "error": "the run stopped early"})
+                    report.update(spent_usd=round(budget.spent_this_run, 6), month_usd=round(budget.month_spent(), 6),
+                                  monthly_cap_usd=monthly)
                     return finish(2)
                 log.error("%s failed: %s", s["title"], exc)
                 failures += 1
                 continue
-            paths_written, warnings = write_outputs(data, s, out_dir, model)
+            try:
+                paths_written, warnings, problems = write_outputs(data, s, out_dir, model)
+            except OSError as exc:  # full disk, locked folder: every later song would be paid for and lost too
+                log.error("Stopping: the shot list for %s could not be saved: %s", s["title"], exc)
+                report["songs"].append({"title": s["title"], "status": "failed", "error": f"could not be saved: {exc}"})
+                for later in todo[i + 1:]:
+                    report["songs"].append({"title": later["title"], "status": "not_started", "error": "the run stopped early"})
+                failures += 1
+                break
             for p in paths_written:
                 log.info("Wrote %s", p)
-            report["songs"].append({"title": s["title"], "status": "written",
-                                    "files": [str(p) for p in paths_written], "warnings": warnings})
+            for problem in problems:
+                log.error("%s: %s", s["title"], problem)
+            entry = {"title": s["title"], "status": "partly_written" if problems else "written",
+                     "files": [str(p) for p in paths_written], "warnings": warnings}
+            if problems:
+                entry["error"] = " ".join(problems)
+                failures += 1
+            report["songs"].append(entry)
     report.update(spent_usd=round(budget.spent_this_run, 6), month_usd=round(budget.month_spent(), 6), monthly_cap_usd=monthly)
     log.info("Done. This run spent $%.2f; this month $%.2f of the $%.2f cap.", budget.spent_this_run, budget.month_spent(), monthly)
     return finish(1 if failures else 0)
@@ -270,14 +396,25 @@ def _fatal(exc: Exception) -> bool:
     return isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.APIConnectionError))
 
 
+def _load_saved(json_file: str) -> tuple[Path, dict, dict]:
+    path = Path(json_file)
+    if not path.is_file():
+        raise SystemExit(f"Shot list JSON not found: {path}")
+    try:
+        payload = json.loads(cc.read_text_any(path))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"{path.name} has a typo or is cut short near line {exc.lineno}: {exc.msg}")
+    data = payload.get("shot_list", payload) if isinstance(payload, dict) else payload
+    problem = shape_problem(data)
+    if problem:
+        raise SystemExit(f"Not a shot list JSON ({problem}): {path}")
+    return path, payload, data
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """Re-validate a saved shot-list JSON. Read-only: the file is never rewritten, so saved sections/shots are preserved."""
-    path = Path(args.json_file)
-    if not path.exists():
-        raise SystemExit(f"Shot list JSON not found: {path}")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    data = payload.get("shot_list", payload)
-    meta = payload.get("meta", {})
+    path, payload, data = _load_saved(args.json_file)
+    meta = payload.get("meta") or {}
     duration = None
     duration_text = meta.get("duration_text") or ""
     if duration_text and duration_text != "estimated (no audio given)":
@@ -298,21 +435,18 @@ def cmd_check(args: argparse.Namespace) -> int:
         if warnings:
             for w in warnings:
                 print(f"WARNING: {w}")
-        else:
-            print("No timing warnings.")
+        earlier = [w for w in result["saved_warnings"] if w not in warnings]
+        for w in earlier:  # e.g. a lip-sync line checked against the full lyrics, which this file doesn't hold
+            print(f"WARNING when it was made: {w}")
+        if not warnings and not earlier:
+            print("No warnings.")
     return 0
 
 
 def cmd_export(args: argparse.Namespace) -> int:
     """Write the prompt spreadsheet for a saved shot list (e.g. one made before it existed). No API use;
     never overwrites (a second export gets ' v2')."""
-    path = Path(args.json_file)
-    if not path.exists():
-        raise SystemExit(f"Shot list JSON not found: {path}")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    data = payload.get("shot_list", payload)
-    if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
-        raise SystemExit(f"Not a shot list JSON (no sections): {path}")
+    path, _, data = _load_saved(args.json_file)
     out = cc.next_version_path(path.parent, path.stem + " - Prompts", ".csv")
     to_prompt_csv(data, out)
     if args.json:
@@ -405,4 +539,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except SystemExit as exc:
+        if getattr(args, "json", False) and isinstance(exc.code, str):  # keep stdout one JSON object
+            print(json.dumps({"program": PROGRAM, "error": exc.code, "exit_code": 1}, indent=2, ensure_ascii=False))
+            logging.getLogger(PROGRAM).error(exc.code)
+            return 1
+        raise
