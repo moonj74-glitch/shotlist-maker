@@ -246,6 +246,9 @@ class UsageLog:
             raw = _patiently(lambda: self.reserved_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
+        except OSError as exc:  # e.g. access denied after the retries: unknown, never zero
+            raise LedgerUnreadable(
+                f"{self.reserved_path} can't be opened, so this month's spend can't be checked: {exc}") from None
         try:
             data = json.loads(raw)
             if not isinstance(data, dict):
@@ -268,7 +271,11 @@ class UsageLog:
 
     def reserved_spend(self, month: Optional[str] = None) -> float:
         month = month or _dt.date.today().strftime("%Y-%m")
-        return round(sum(r["usd"] for r in self.reservations().values() if r["time"].startswith(month)), 6)
+        total = sum(r["usd"] for r in self.reservations().values() if r["time"].startswith(month))
+        if not math.isfinite(total):  # inf would be invalid JSON and a lie; refuse instead
+            raise LedgerUnreadable(f"{self.reserved_path} holds more than can be represented as a total, "
+                                   "so this month's spend can't be checked")
+        return round(total, 6)
 
     def records(self) -> list[dict]:
         """Each call once, with cost_usd as the amount that counts against the cap (see _charge). Lines that can't be
@@ -313,7 +320,11 @@ class UsageLog:
                 f"Line {self.damaged[0]}{more} of {self.path} can't be read, priced or dated, so this month's spend can't "
                 "be checked and no paid call will be made. Check the real spend in the Claude Console, keep a copy of the "
                 "file, then correct that line. Every other line is fine as it is.")
-        return round(sum(r["cost_usd"] for r in rows if r["time"].startswith(month)), 6)
+        total = sum(r["cost_usd"] for r in rows if r["time"].startswith(month))
+        if not math.isfinite(total):  # inf would be invalid JSON and a lie; refuse instead
+            raise LedgerUnreadable(f"{self.path} holds more than can be represented as a total, "
+                                   "so this month's spend can't be checked")
+        return round(total, 6)
 
     def summary(self, month: Optional[str] = None) -> str:
         month = month or _dt.date.today().strftime("%Y-%m")
@@ -361,7 +372,10 @@ class Budget:
 
     def month_spent(self) -> float:
         """Read fresh every time: other programs spend from the same month."""
-        return self.usage_log.month_spend() + self.usage_log.reserved_spend()
+        total = self.usage_log.month_spend() + self.usage_log.reserved_spend()
+        if not math.isfinite(total):  # combined log + reserves can overflow even when each is finite
+            raise LedgerUnreadable("this month's spend is too large to represent, so it can't be checked")
+        return total
 
     def month_report(self) -> dict:
         """The month for a report. If it can't be known it says so, instead of stopping the report."""
