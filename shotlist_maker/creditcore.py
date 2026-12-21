@@ -240,18 +240,23 @@ class UsageLog:
             fh.write(lead + json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n")
 
     def reservations(self) -> dict[str, dict]:
-        """Raises BudgetExceeded if the file can't be read: then nobody knows what is still running."""
+        """Raises LedgerUnreadable if the file can't be read or any entry can't be priced or dated:
+        then nobody knows what is still running or which month it belongs to."""
         try:
             raw = _patiently(lambda: self.reserved_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         try:
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("not a map")
             for r in data.values():
-                if not math.isfinite(r["usd"]) or r["usd"] < 0 or not isinstance(r["time"], str):
+                usd = r.get("usd") if isinstance(r, dict) else None
+                if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0:
                     raise ValueError("usd")
+                _check_time(r)  # same strict actual-date contract as log lines: no compact/numeric/ambiguous dates
             return data
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             raise LedgerUnreadable(
                 f"{self.reserved_path} can't be read, so this month's spend can't be checked. Check the real spend in "
                 "the Claude Console, then move that file away.") from None
