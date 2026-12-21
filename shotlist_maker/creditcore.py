@@ -187,6 +187,17 @@ def _patiently(step):
     return step()
 
 
+def _charge(row: dict) -> float:
+    """What one line counts for. A program that never learned a call's cost leaves cost_usd empty and writes the
+    most it could be as cap_charge_usd; that amount counts, not zero. Raises ValueError if neither is there."""
+    amounts = [float(row[k]) for k in ("cost_usd", "cap_charge_usd") if row.get(k) is not None]
+    if not amounts and row.get("estimated_cost_usd") is not None:
+        amounts = [float(row["estimated_cost_usd"])]
+    if not amounts or not all(math.isfinite(a) and a >= 0 for a in amounts):
+        raise ValueError("no usable cost")
+    return max(amounts)
+
+
 class UsageLog:
     """Append-only JSON-lines record of every API call (one shared file for all tools).
 
@@ -240,27 +251,29 @@ class UsageLog:
     def records(self) -> list[dict]:
         if not self.path.exists():
             return []
-        out, unreadable = [], 0
+        """Each call once, with cost_usd as the amount that counts against the cap (see _charge)."""
+        rows: dict[Any, dict] = {}
+        unreadable = 0
         with open(self.path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+            for n, line in enumerate(fh):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     r = json.loads(line)
-                    cost = float(r.get("cost_usd") or 0.0)
-                    if not math.isfinite(cost) or cost < 0:
-                        raise ValueError("cost")
+                    r["cost_usd"] = _charge(r)
                 except (ValueError, TypeError, AttributeError):
                     unreadable += 1
                     continue
-                r["cost_usd"] = cost
-                out.append(r)
+                # Draft Stills writes a line before each call and another after: the later one stands
+                key = r.get("intent_id") if isinstance(r.get("intent_id"), str) and r["intent_id"] else n
+                rows.pop(key, None)
+                rows[key] = r
         if unreadable > self._warned:
             self._warned = unreadable
             log.warning("%d line(s) in the usage log can't be read, so this month's real spend may be higher than shown: %s",
                         unreadable, self.path)
-        return out
+        return list(rows.values())
 
     def month_spend(self, month: Optional[str] = None) -> float:
         month = month or _dt.date.today().strftime("%Y-%m")

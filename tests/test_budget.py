@@ -265,3 +265,23 @@ def test_the_ledger_keeps_its_old_shape(log):
     assert set(json.loads(log.path.read_text())) == {
         "time", "program", "item", "model", "requested_model", "stop_reason", "input_tokens", "output_tokens",
         "cache_write_tokens", "cache_read_tokens", "cost_usd", "seconds"}
+
+
+def test_a_cost_another_program_never_learned_counts_at_its_reserve(log):
+    now = cc._dt.datetime.now().isoformat()
+    rows = [
+        {"time": now, "program": "draft-stills", "intent_id": "a", "cost_usd": None, "cap_charge_usd": 0.25},   # before
+        {"time": now, "program": "draft-stills", "intent_id": "a", "cost_usd": 0.31, "cap_charge_usd": 0.31},   # after
+        {"time": now, "program": "draft-stills", "intent_id": "b", "cost_usd": None, "cap_charge_usd": 0.25},   # never finished
+        {"time": now, "program": "draft-stills", "cost_usd": 0.10, "cap_charge_usd": 0.25},
+        {"time": now, "program": "archive", "cost_usd": 1.0},
+    ]
+    log.path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert log.month_spend() == pytest.approx(0.31 + 0.25 + 0.25 + 1.0)
+    assert len(log.records()) == 4
+
+
+@pytest.mark.parametrize("row", [{}, {"cost_usd": None}, {"cost_usd": None, "cap_charge_usd": "x"}, {"cost_usd": 1, "cap_charge_usd": -1}])
+def test_a_line_without_any_usable_cost_is_reported(log, caplog, row):
+    log.path.write_text(json.dumps(row) + "\n")
+    assert log.records() == [] and "1 line(s)" in caplog.text
