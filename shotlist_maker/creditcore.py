@@ -327,17 +327,26 @@ class UsageLog:
         return round(total, 6)
 
     def summary(self, month: Optional[str] = None) -> str:
+        """Human report: an unreadable log or an unrepresentable total is shown as DO NOT KNOW, never a crash or $inf."""
         month = month or _dt.date.today().strftime("%Y-%m")
-        rows = [r for r in self.records() if str(r.get("time", "")).startswith(month)]
+        try:
+            all_rows = self.records()
+            open_error = None
+        except OSError as exc:  # e.g. the log is denied: the report says so instead of crashing
+            all_rows, open_error = [], exc
+        rows = [r for r in all_rows if str(r.get("time", "")).startswith(month)]
         by_prog: dict[str, list] = {}
         for r in rows:
             by_prog.setdefault(r.get("program", "?"), []).append(r)
         lines = [f"Claude API use for {month} (log: {self.path})"]
+        if open_error is not None:
+            lines.append(f"  {self.path} can't be opened, so the log total is DO NOT KNOW: {open_error}")
         for prog, rs in sorted(by_prog.items()):
             cost = sum(x.get("cost_usd", 0.0) for x in rs)
             tin = sum(x.get("input_tokens", 0) for x in rs)
             tout = sum(x.get("output_tokens", 0) for x in rs)
-            lines.append(f"  {prog}: {len(rs)} calls, ${cost:.2f}, {tin:,} input / {tout:,} output tokens")
+            cost_text = f"${cost:.2f}" if math.isfinite(cost) else "DO NOT KNOW (too large to represent)"
+            lines.append(f"  {prog}: {len(rs)} calls, {cost_text}, {tin:,} input / {tout:,} output tokens")
         try:
             held = self.reserved_spend(month)
         except LedgerUnreadable as exc:
@@ -345,7 +354,8 @@ class UsageLog:
             lines.append(f"  {exc}")
         if held:
             lines.append(f"  Still running, or ended without a known cost: up to ${held:.2f} (counts against the monthly cap)")
-        lines.append(f"  Total: ${sum(x.get('cost_usd', 0.0) for x in rows):.2f}")
+        total = sum(x.get("cost_usd", 0.0) for x in rows)
+        lines.append(f"  Total: ${total:.2f}" if math.isfinite(total) else "  Total: DO NOT KNOW (too large to represent)")
         if self.damaged:
             lines.append(f"  The real total may be higher: {len(self.damaged)} line(s) can't be read (the first is line "
                          f"{self.damaged[0]}). Paid runs are refused until that is put right.")

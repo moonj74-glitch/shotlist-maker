@@ -83,3 +83,32 @@ def test_finite_amounts_unaffected(log):
     report = cc.Budget(5, 150, log).month_report()
     assert report["month_usd"] == pytest.approx(1.0)
     json.dumps(report, allow_nan=False)
+
+
+def test_summary_with_denied_log_says_do_not_know_not_crash(log):
+    log.path.write_text(json.dumps(GOOD) + "\n", encoding="utf-8")
+    real_read, real_sleep = _deny("usage.jsonl")
+    try:
+        text = log.summary(MONTH)
+    finally:
+        Path.read_text = real_read
+        time.sleep = real_sleep
+    assert "DO NOT KNOW" in text and "can't be opened" in text
+    assert "$inf" not in text
+
+
+def test_summary_with_overflow_total_says_do_not_know_not_inf(log):
+    log.path.write_text(json.dumps({**GOOD, "cost_usd": 1e308, "cap_charge_usd": 1e308}) + "\n"
+                        + json.dumps({**GOOD, "cost_usd": 1e308, "cap_charge_usd": 1e308}) + "\n", encoding="utf-8")
+    text = log.summary(MONTH)
+    assert "DO NOT KNOW (too large to represent)" in text
+    assert "$inf" not in text and "inf" not in text.lower().replace("do not know", "")
+    # the spend gate itself still refuses
+    with pytest.raises(cc.LedgerUnreadable, match="represent"):
+        cc.Budget(5, 150, log).month_spent()
+
+
+def test_summary_normal_total_unaffected(log):
+    log.path.write_text(json.dumps(GOOD) + "\n", encoding="utf-8")
+    text = log.summary(MONTH)
+    assert "Total: $0.30" in text
