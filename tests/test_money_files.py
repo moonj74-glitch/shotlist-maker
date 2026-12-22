@@ -58,6 +58,8 @@ CASES = {
     "set aside: true": (row(), held(usd=True), NO), "set aside: text": (row(), held(usd="1"), NO), "set aside: negative": (row(), held(usd=-1), NO), "set aside: not a number": (row(), held(usd=float("nan")), NO), "set aside: no amount": (row(), b'{"a": {"time": "' + NOW.encode() + b'"}}', NO),
     "set aside: huge whole number": (row(), held(usd=HUGE), NO), "set aside: two of 10^308": (row(), two(10 ** 308), NO), "set aside: two of 1e308": (row(), two(1e308), NO),
     "set aside: no time": (row(), b'{"a": {"usd": 1}}', NO), "set aside: compact time": (row(), held(time="20261221"), NO), "set aside: Z": (row(), held(time=NOW + "Z"), 0.8), "set aside: title with U+2028": (row(), held(item="a\u2028b"), 0.8),
+    "an old Draft Stills $0.00 with no price": (row(program="draft-stills", cost_usd=0.0, cost_basis="provider dashboard"), None, NO),  # the first Draft Stills: $0.00 meant no price
+    "another program's $0.00 is a free call": (row(program="sync-pitch-kit", cost_usd=0.0), None, 0),
     "set aside: a broken letter": (row(), held(item="caf#").replace(b"#", b"\xe9"), NO), "set aside: byte-order mark": (row(), b"\xef\xbb\xbf" + held(), NO), "set aside: deeply nested": (row(), DEEP.encode(), NO),
 }
 

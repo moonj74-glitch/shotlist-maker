@@ -187,7 +187,7 @@ def _patiently(step):
     return step()
 
 
-# The first Draft Stills wrote a call it had no price for like this, with cost_usd empty. Those old lines are valid.
+# The first Draft Stills wrote a call it had no price for like this, with cost_usd empty or $0.00. Those old lines are valid.
 _OLD_ESTIMATE = re.compile(r"ESTIMATE \$([0-9]+(?:\.[0-9]+)?)(?:\s+\(model price DO NOT KNOW[^)]*\))?")
 
 
@@ -195,7 +195,13 @@ def _charge(row: dict) -> float:
     """What one line counts for. A program that never learned a call's cost leaves cost_usd empty and writes the
     most it could be as cap_charge_usd; that amount counts, not zero. Raises ValueError if any amount given is not a
     real number, or if there is none."""
-    amounts = [row[k] for k in ("cost_usd", "cap_charge_usd") if row.get(k) is not None]
+    keys = ("cost_usd", "cap_charge_usd")
+    cost = row.get("cost_usd")
+    if _program(row) == "draft-stills" and type(cost) in (int, float) and cost == 0:
+        # The first Draft Stills wrote $0.00 for a call it had no price for: that zero is not an amount.
+        # Draft Stills and Status Board read it the same way, so all four programs agree on the month.
+        keys = ("cap_charge_usd",)
+    amounts = [row[k] for k in keys if row.get(k) is not None]
     if not amounts and row.get("estimated_cost_usd") is not None:
         amounts = [row["estimated_cost_usd"]]
     if not amounts and (old := _OLD_ESTIMATE.fullmatch(str(row.get("cost_basis") or ""))):

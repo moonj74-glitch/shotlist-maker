@@ -29,6 +29,7 @@ VALID = {  # what each line counts for
     "an unknown program with extra fields": ({**GOOD, "program": "archive", "anything": [1, {"x": None}]}, 0.3),
     "a time with a zone": ({**GOOD, "time": MONTH + "-02T10:00:00-07:00"}, 0.3),
     "an old Draft Stills line without a price": ({**GOOD, "cost_usd": None, "cost_basis": OLD_TEXT}, 0.25),
+    "an old Draft Stills $0.00 with its estimate": ({**GOOD, "program": "draft-stills", "cost_usd": 0.0, "cost_basis": OLD_TEXT}, 0.25),
     "last year": ({**GOOD, "time": "2025-01-31T10:00:00"}, 0.0),
 }
 DAMAGED = {
@@ -236,7 +237,8 @@ def test_all_three_programs_agree_on_every_line(tmp_path):
     assert out.returncode == 0, out.stderr
     differ = {n: a for n, a in zip(cases, json.loads(out.stdout).values()) if len(set(map(str, a))) > 1}
     # Draft Stills also stops for its own old line, until a person has reconciled it. It is valid, so these two count it.
-    assert differ == {"an old Draft Stills line without a price": [0.55, 0.55, "refuses"]}
+    assert differ == {"an old Draft Stills line without a price": [0.55, 0.55, "refuses"],
+                      "an old Draft Stills $0.00 with its estimate": [0.55, 0.55, "refuses"]}
     assert all(a == ["refuses"] * 3 for n, a in zip(cases, json.loads(out.stdout).values()) if n in DAMAGED)
 
 
