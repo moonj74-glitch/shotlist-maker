@@ -351,7 +351,7 @@ def cmd_make(args: argparse.Namespace) -> int:
                 data = cc.generate_json(
                     client, settings=settings, budget=budget, usage_log=usage_log, program=PROGRAM,
                     label=s["title"], system=system, user=user, schema=SCHEMA, max_tokens=args.max_tokens,
-                    images=imgs or None,
+                    images=imgs or None, keep=True, fresh=args.force,
                 )
             except cc.BudgetExceeded as exc:
                 log.warning("%s", exc)
@@ -387,6 +387,7 @@ def cmd_make(args: argparse.Namespace) -> int:
                     report["songs"].append({"title": later["title"], "status": "not_started", "error": "the run stopped early"})
                 failures += 1
                 break
+            cc.answer_saved(usage_log, PROGRAM, s["title"])
             for p in paths_written:
                 log.info("Wrote %s", p)
             for problem in problems:

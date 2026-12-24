@@ -122,6 +122,8 @@ All options: `shotlist make --help`.
   under $1): it counts the longest possible answer, twice if a fallback model may answer.
 - Afterwards it logs the real tokens and cost to `C:\Users\jason\.claude-credit-tools\usage.jsonl`, counting a
   declined first try as well as the answer.
+- An answer that was paid for but could not be saved is kept next to that log and used on the next run for free. A song
+  that brings no usable answer is paid for three times at most; after that, change the song or `--max-tokens`, or use `--force`.
 - Both programs check and set money aside through the same file, so running them together can't pass the monthly
   cap. Update both together: an older copy of either one doesn't see what the other has set aside.
 - If a call breaks off and its cost never comes back, the most it could have cost stays counted for the month

@@ -252,3 +252,39 @@ def test_a_call_that_cannot_be_priced_is_refused_even_as_a_dry_run(songs, args):
         with pytest.raises(SystemExit):
             songs.run(*args, *extra)
     assert songs.paid == 0
+
+
+# ---- an answer is paid for once (2026-12-24)
+
+def test_a_shot_list_that_could_not_be_saved_is_not_paid_for_again(songs, monkeypatch):
+    (songs.folder / "Song.txt").write_text("words")
+    real = cli.write_outputs
+    monkeypatch.setattr(cli, "write_outputs", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert songs.run() == 1 and songs.paid == 1
+    monkeypatch.setattr(cli, "write_outputs", real)
+    assert songs.run() == 0 and songs.paid == 1
+    assert songs.run("--force") == 0 and songs.paid == 2  # asked for a new one, so a new one is bought
+
+
+@pytest.mark.parametrize("bad", [message(SAMPLE, stop_reason="max_tokens"), message(stop_reason="refusal"),
+                                 message("not json"), RuntimeError("the line dropped")])
+def test_a_song_that_keeps_failing_is_paid_for_three_times_at_most(songs, bad, capsys):
+    (songs.folder / "Song.txt").write_text("words")
+    songs.client = FakeClient([bad] * 6)
+    for _ in range(5):
+        assert songs.run() == 1
+    assert songs.paid == 3
+    capsys.readouterr()
+    assert songs.run("--json") == 1
+    assert "--force" in statuses(capsys)[0]["songs"][0]["error"]
+    (songs.folder / "Song.txt").write_text("new words")  # a changed song gets a fresh start
+    assert songs.run() == 1 and songs.paid == 4
+    assert songs.run("--force") == 1 and songs.paid == 5
+
+
+def test_long_prompts_to_haiku_are_priced_five_times_higher():
+    from types import SimpleNamespace as NS
+    use = lambda n: NS(input_tokens=n, output_tokens=1_000_000, cache_creation_input_tokens=0, cache_read_input_tokens=0)  # noqa: E731
+    assert cc.cost_from_usage("claude-haiku-5-5", use(100_000)) == pytest.approx(0.01 + 0.50)
+    assert cc.cost_from_usage("claude-haiku-5-5-20261001", use(200_000)) == pytest.approx(0.10 + 2.50)
+    assert cc.cost_from_usage("claude-opus-5-5", use(200_000)) == pytest.approx(0.80 + 20.0)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import codecs
 import datetime as _dt
+import hashlib
 import json
 import logging
 import math
@@ -46,6 +47,9 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-sonnet-5": (2.00, 10.00, 2.50, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01),
 }
+# A prompt over this many tokens is billed at every price above times this factor.
+# (platform.claude.com, "Pricing", read 2026-12-24)
+LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5)}
 # Which model may answer when the requested one declines. Named here, not left to the API's "default",
 # because the most a call can cost is only known when every model that might run is known and priced.
 # (Permitted pairs: platform.claude.com, "Fallback models".)
@@ -80,6 +84,11 @@ def price_for(model: str) -> tuple[float, float, float, float]:
     return PRICES[name]
 
 
+def _long_prompt_factor(model: str, prompt_tokens: int) -> int:
+    limit, factor = LONG_PROMPT.get(re.sub(r"-20\d{6}$", "", model or ""), (math.inf, 1))
+    return factor if prompt_tokens > limit else 1
+
+
 def add_prices(cfg: dict) -> None:
     """[common.prices] in config.toml: "model" = [input, output, cache write, cache read], USD per million tokens."""
     prices = cfg.get("prices") or {}
@@ -111,7 +120,8 @@ def worst_case_cost(model: str, input_text: str, max_tokens: int, fallbacks: boo
     total = 0.0
     for m in attempts(model, fallbacks):
         pin, pout, pcw, _ = price_for(m)
-        total += (estimate_tokens(input_text) + IMAGE_TOKENS * images) * max(pin, pcw) + max_tokens * pout
+        prompt = estimate_tokens(input_text) + IMAGE_TOKENS * images
+        total += (prompt * max(pin, pcw) + max_tokens * pout) * _long_prompt_factor(m, prompt)
     return total / 1_000_000
 
 
@@ -121,10 +131,13 @@ def cost_from_usage(model: str, usage: Any) -> float:
     parts = getattr(usage, "iterations", None) or [usage]
     total = 0.0
     for part in parts:
-        pin, pout, pcw, pcr = price_for(getattr(part, "model", None) or model)
+        name_used = getattr(part, "model", None) or model
+        pin, pout, pcw, pcr = price_for(name_used)
         g = lambda name: int(getattr(part, name, 0) or 0)  # noqa: E731,B023
+        prompt = g("input_tokens") + g("cache_creation_input_tokens") + g("cache_read_input_tokens")
         total += (g("input_tokens") * pin + g("output_tokens") * pout
-                  + g("cache_creation_input_tokens") * pcw + g("cache_read_input_tokens") * pcr)
+                  + g("cache_creation_input_tokens") * pcw + g("cache_read_input_tokens") * pcr
+                  ) * _long_prompt_factor(name_used, prompt)
     return total / 1_000_000
 
 
@@ -597,6 +610,46 @@ def _outcome(exc: Exception) -> tuple[bool, bool]:
     return never_sent, never_sent
 
 
+# What came back for one paid request is kept beside the usage log until the caller has saved it, so a full
+# disk never means paying twice. Tries without a usable answer are counted there too, and stop at MAX_TRIES.
+MAX_TRIES = 3
+
+
+def _answer_path(usage_log: UsageLog, program: str, label: str) -> Path:
+    name = hashlib.sha256(f"{program}\0{label}".encode("utf-8", errors="replace")).hexdigest()[:24]
+    return usage_log.path.parent / "answers" / f"{name}.json"
+
+
+def _read_kept(path: Path, request: str) -> dict:
+    """What is known about exactly this request; a changed song, model or length starts fresh."""
+    try:
+        kept = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning("Could not read the kept answer %s: %s", path, exc)
+        return {}
+    return kept if isinstance(kept, dict) and kept.get("request") == request else {}
+
+
+def _keep(path: Path, kept: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        part.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+        _patiently(lambda: os.replace(part, path))
+    except OSError as exc:  # the caller still gets the answer; only the safety copy is missing
+        log.error("Could not keep a copy of the paid answer: %s", exc)
+
+
+def answer_saved(usage_log: UsageLog, program: str, label: str) -> None:
+    """Call once the answer is safely in the caller's own file."""
+    try:
+        _answer_path(usage_log, program, label).unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("Could not remove the kept answer for %s: %s", label, exc)
+
+
 def generate_json(
     client: Any,
     *,
@@ -610,9 +663,14 @@ def generate_json(
     schema: dict,
     max_tokens: int,
     images: Optional[list] = None,
+    keep: bool = False,
+    fresh: bool = False,
 ) -> dict:
     """One structured-output call. Sets aside the most it could cost first, logs the real cost after.
 
+    keep: hold the answer until answer_saved(). Until then the same request gets it back for free, and a request
+    that brings no usable answer is paid for MAX_TRIES times at most.
+    fresh: with keep, pay for a new answer whatever was kept or tried before.
     images: optional list of (media_type, base64_data) attached to the user message
     (vision input such as existing storyboard images).
     """
@@ -637,6 +695,21 @@ def generate_json(
         kwargs["betas"] = [FALLBACK_BETA]
         kwargs["fallbacks"] = [{"model": m, "max_tokens": max_tokens} for m in others]
 
+    kept_path = _answer_path(usage_log, program, label)
+    request = hashlib.sha256(json.dumps(kwargs, sort_keys=True).encode("utf-8", errors="replace")).hexdigest()
+    kept = _read_kept(kept_path, request) if keep and not fresh else {}
+    if "answer" in kept:
+        log.info("%s: using the answer already paid for. --force pays for a new one.", label)
+        return kept["answer"]
+    tries = kept.get("tries", 0)
+    if tries >= MAX_TRIES:
+        raise ClaudeCallError(f"{label}: tried {tries} times without a usable answer, so it is not paid for again. "
+                              f"Last problem: {kept.get('problem')} Change the request (for example --max-tokens), or use --force.")
+
+    def failed(problem: str) -> None:
+        if keep:
+            _keep(kept_path, {"request": request, "tries": tries + 1, "problem": problem})
+
     started = time.time()
     for turn in range(RETRIES + 1):
         rid = budget.reserve(estimate, label, program)
@@ -655,6 +728,8 @@ def generate_json(
             except Exception as err:  # what was set aside just stays counted; the first problem is the one to report
                 log.error("%s", err)
             if not again or turn == RETRIES:
+                if not free and isinstance(exc, Exception):
+                    failed(f"{type(exc).__name__}.")
                 raise
             log.info("%s: trying again (%s)", label, exc)
             time.sleep(min(60, 2 ** turn))
@@ -690,6 +765,17 @@ def generate_json(
                   label, cost, estimate, exc)
     log.info("%s: %s, $%.4f (run total $%.2f)", label, served_by, cost, budget.spent_this_run)
 
+    try:
+        answer = _answer_from(msg, label, max_tokens)
+    except ClaudeCallError as exc:
+        failed(str(exc))
+        raise
+    if keep:
+        _keep(kept_path, {"request": request, "answer": answer})
+    return answer
+
+
+def _answer_from(msg: Any, label: str, max_tokens: int) -> dict:
     if msg.stop_reason == "refusal":
         details = getattr(msg, "stop_details", None)
         raise RefusedError(f"Claude declined {label}: {getattr(details, 'explanation', '') or 'no reason given'}")
