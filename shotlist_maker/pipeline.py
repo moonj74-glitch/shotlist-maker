@@ -39,7 +39,9 @@ Rules for the shot list:
 - "kind" is one of: still, still_with_moves, hero_motion, lip_sync, title_card.
   For still and still_with_moves, put the editing move (push-in, pan, parallax) in "motion_prompt" or leave it
   empty; leave end_frame_prompt empty. For hero_motion, fill image_prompt (start frame), end_frame_prompt and
-  motion_prompt. For lip_sync, put the exact lyric line sung in "lyric_line".
+  motion_prompt. For title_card, put the exact words to show in "description", and still fill image_prompt with
+  the picture behind them, with no lettering in it: the words are added in editing. For lip_sync, put the exact lyric line
+  sung in "lyric_line".
 - Copy lyrics exactly as given, in each section's "lyrics" and in every "lyric_line": same words, no
   paraphrase, no added or dropped words. The program checks lip-sync lines word for word against the lyrics.
 - Number shots 1, 2, 3... straight through the whole song; never restart the count in a new section.

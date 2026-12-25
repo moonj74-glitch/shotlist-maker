@@ -95,6 +95,8 @@ def check_content(data: dict, lyrics: Optional[str] = None) -> list[str]:
                 warnings.append(f"{label}: lip-sync shot has no lyric line.")
             elif source and f" {line} " not in f" {source} ":
                 warnings.append(f"{label}: lip-sync line \"{shot['lyric_line']}\" is not word for word in the lyrics.")
+        if kind in ("still", "still_with_moves", "title_card") and not (shot.get("image_prompt") or "").strip():
+            warnings.append(f"{label}: has no image prompt, so no picture can be made for it.")
         if kind == "hero_motion":
             missing = [n for k, n in (("image_prompt", "start frame"), ("end_frame_prompt", "end frame"),
                                       ("motion_prompt", "motion")) if not (shot.get(k) or "").strip()]

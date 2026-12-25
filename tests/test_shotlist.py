@@ -386,3 +386,13 @@ def test_storyboard_name_matching_ignores_spaces_and_underscores(tmp_path):
     assert len(imgs) == 1 and imgs[0][0] == "image/png"
     assert cli.load_storyboard_images(boards, "Another Song") == []
     assert cli.load_storyboard_images(tmp_path / "missing", "Death Comes Knocking") == []
+
+
+@pytest.mark.parametrize("kind", ["still", "still_with_moves", "title_card"])
+def test_a_shot_that_needs_a_picture_but_has_no_prompt_is_flagged(kind):
+    """The step that makes the stills refuses a list with such a shot, so say it here first."""
+    s = shot(1, "0:00", "0:05", kind)
+    data = {"sections": [{"lyrics": "", "shots": [s]}]}
+    assert render.check_content(data) == []
+    s["image_prompt"] = " "
+    assert render.check_content(data) == ["Shot 1: has no image prompt, so no picture can be made for it."]
