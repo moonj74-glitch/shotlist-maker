@@ -795,12 +795,69 @@ LYRIC_EXTS = TEXT_EXTS | {".docx"}
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".aif", ".aiff", ".ogg"}
 
 
+def as_it_reads(document) -> None:
+    """Changes the opened document, in memory only, to what it says with its tracked changes accepted.
+
+    python-docx passes over text that a tracked insertion, a content control, a smart tag or a simple field holds, and
+    over text boxes, without a word: "The harbor was not safe" with "not" just inserted came out as "The harbor was safe"."""
+    from docx.oxml.ns import qn
+
+    body = document.element.body
+    # Word's second copy of a text box, for old versions. (python-docx does not know this prefix.)
+    fallback = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+    for gone in list(body.iter(qn("w:del"), qn("w:moveFrom"), fallback)):
+        if gone.getparent() is not None:
+            gone.getparent().remove(gone)
+    settings = {qn(f"w:{name}") for name in ("sdtPr", "sdtEndPr", "smartTagPr", "customXmlPr")}
+    for holder in list(body.iter(*(qn(f"w:{name}") for name in ("ins", "moveTo", "sdt", "sdtContent", "smartTag",
+                                                                "customXml", "fldSimple")))):
+        parent = holder.getparent()
+        at = parent.index(holder)
+        parent.remove(holder)
+        for child in reversed([c for c in holder if c.tag not in settings]):
+            parent.insert(at, child)
+    for box in list(body.iter(qn("w:txbxContent"))):     # its paragraphs follow the one it is anchored in
+        anchor = box.getparent()
+        while anchor is not None and anchor.tag != qn("w:p"):
+            anchor = anchor.getparent()
+        for child in reversed(list(box)) if anchor is not None else ():
+            anchor.addnext(child)
+
+
+def word_text(path: Path) -> str:
+    """Every line of a Word file in reading order, tables included: a lyric sheet is often laid out as one.
+    A row of short cells ("Chorus", then its line) stays one line; a row with a whole verse in a cell gives cell after cell."""
+    import docx
+    from docx.table import Table
+
+    document = docx.Document(str(path))
+    as_it_reads(document)
+
+    def lines(container) -> list[str]:
+        out: list[str] = []
+        for block in container.iter_inner_content():
+            if not isinstance(block, Table):
+                out.append(block.text)
+                continue
+            seen = []           # python-docx gives a merged cell once for each place it covers
+            for row in block.rows:
+                cells = []
+                for cell in row.cells:
+                    if not any(cell._tc is tc for tc in seen):
+                        seen.append(cell._tc)
+                        text = "\n".join(lines(cell)).strip()
+                        if text:
+                            cells.append(text)
+                out.append(("\n\n" if any("\n" in text for text in cells) else "\t").join(cells))
+        return out
+
+    return "\n".join(lines(document)).strip()
+
+
 def read_text_any(path: Path) -> str:
     path = Path(path)
     if path.suffix.lower() == ".docx":
-        import docx
-
-        return "\n".join(p.text for p in docx.Document(str(path)).paragraphs).strip()
+        return word_text(path)
     raw = path.read_bytes()
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):  # Notepad's "Unicode"
         return raw.decode("utf-16", errors="replace").strip()
