@@ -85,9 +85,9 @@ def find_storyboard_images(folder, title: str) -> list:
     if not d.is_dir():
         log.warning("Storyboard folder not found: %s", d)
         return []
-    want = cc.safe_name(title).casefold()  # as a file name: "Where Did You Go?" can only be saved without the "?"
+    want = cc.safe_name(title, 300).casefold()  # as a file name: "Where Did You Go?" can only be saved without the "?"
     found = [p for p in sorted(d.iterdir())
-             if _IMAGE_EXTS.get(p.suffix.lower()) and cc.safe_name(p.stem).casefold() == want]
+             if _IMAGE_EXTS.get(p.suffix.lower()) and cc.safe_name(p.stem, 300).casefold() == want]
     if not found:
         log.warning("%s: no picture with this song's name in %s, so none is sent with it.", title, d)
     return found

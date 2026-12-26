@@ -725,10 +725,11 @@ def generate_json(
         try:
             rid = budget.reserve(estimate, label, program)
         except BudgetExceeded as exc:
+            if trouble:
+                failed(trouble)
             if not trouble or isinstance(exc, LedgerUnreadable):
                 raise
             # It was the API's trouble that used up the cap, so this is a failed try, not a normal stop at a cap.
-            failed(trouble)
             raise ClaudeCallError(f"{label}: {trouble} No room is left under the cap to try again.") from exc
         try:
             with client.beta.messages.stream(**kwargs) as stream:

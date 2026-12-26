@@ -110,3 +110,31 @@ def test_text_boxes_in_one_paragraph_are_read_in_order(tmp_path):
                            "</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"))
     d.save(tmp_path / "s.docx")
     assert cc.word_text(tmp_path / "s.docx").split("\n") == ["Title", "Verse one", "Verse two"]
+
+
+def test_a_charged_try_is_remembered_when_the_spending_log_is_locked_next(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc.time, "sleep", lambda s: None)
+    down = RuntimeError("server error")
+    down.status_code = 500
+    real = cc.Budget.reserve
+    for _ in range(3):
+        asked = []
+
+        def reserve(self, *a, **k):
+            asked.append(1)
+            if len(asked) > 1:
+                raise cc.LedgerUnreadable("in use")
+            return real(self, *a, **k)
+        monkeypatch.setattr(cc.Budget, "reserve", reserve)
+        with pytest.raises(cc.LedgerUnreadable):
+            ask(FakeClient([down]), tmp_path)
+    monkeypatch.setattr(cc.Budget, "reserve", real)
+    with pytest.raises(cc.ClaudeCallError, match="tried 3 times"):
+        ask(FakeClient([]), tmp_path)
+
+
+def test_a_long_title_takes_only_its_own_picture(tmp_path):
+    title = ("A Very Long Song Title " * 5)[:80].strip().ljust(80, "x")
+    for name in title, title + " - rejected":
+        (tmp_path / f"{name}.png").write_bytes(b"x")
+    assert [p.stem for p in cli.find_storyboard_images(tmp_path, title)] == [title]
