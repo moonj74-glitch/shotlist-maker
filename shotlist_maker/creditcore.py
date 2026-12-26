@@ -747,8 +747,8 @@ def generate_json(
             if not free:
                 trouble = f"{type(exc).__name__}: {exc}."
             if not again or turn == RETRIES:
-                if not free and isinstance(exc, Exception):
-                    failed(f"{type(exc).__name__}.")
+                if trouble and isinstance(exc, Exception):  # an earlier turn may have been charged
+                    failed(trouble)
                 raise
             log.info("%s: trying again (%s)", label, exc)
             time.sleep(min(60, 2 ** turn))

@@ -74,6 +74,18 @@ def test_api_trouble_that_uses_up_the_cap_is_a_failure_not_a_normal_stop(tmp_pat
     assert len(client.calls) == paid
 
 
+def test_a_try_that_may_have_been_charged_counts_when_the_last_error_was_free(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc.time, "sleep", lambda s: None)
+    down, busy = RuntimeError("server error"), RuntimeError("busy")
+    down.status_code, busy.status_code = 500, 529
+    client = FakeClient(([down] + [busy] * cc.RETRIES) * 4)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="busy"):
+            ask(client, tmp_path)
+    with pytest.raises(cc.ClaudeCallError, match="tried 3 times"):
+        ask(client, tmp_path)
+
+
 def test_a_lock_file_left_by_a_closed_window_does_not_block(tmp_path):
     (tmp_path / ".run.lock").write_text("4242")
     with cc.RunLock(tmp_path):
