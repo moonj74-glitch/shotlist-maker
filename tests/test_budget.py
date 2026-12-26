@@ -155,7 +155,7 @@ def test_a_call_that_broke_off_stays_counted_at_its_most(log, error):
 def test_server_errors_are_tried_again_only_while_the_caps_allow_the_worst(log):
     most = cc.worst_case_cost(M, "su{}", 1000)
     client = FakeClient([status_error(500)] * 9)
-    with pytest.raises(cc.BudgetExceeded):
+    with pytest.raises(cc.ClaudeCallError):
         call(client, log, cc.Budget(most * 2.5, 150, log))
     assert len(client.calls) == 2
 

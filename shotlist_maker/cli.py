@@ -85,10 +85,12 @@ def find_storyboard_images(folder, title: str) -> list:
     if not d.is_dir():
         log.warning("Storyboard folder not found: %s", d)
         return []
-    want = re.sub(r"[\s_]+", " ", title).strip().lower()
-    return [p for p in sorted(d.iterdir())
-            if _IMAGE_EXTS.get(p.suffix.lower())
-            and re.sub(r"[\s_]+", " ", p.stem).strip().lower() == want]
+    want = cc.safe_name(title).casefold()  # as a file name: "Where Did You Go?" can only be saved without the "?"
+    found = [p for p in sorted(d.iterdir())
+             if _IMAGE_EXTS.get(p.suffix.lower()) and cc.safe_name(p.stem).casefold() == want]
+    if not found:
+        log.warning("%s: no picture with this song's name in %s, so none is sent with it.", title, d)
+    return found
 
 
 def load_storyboard_images(folder, title: str) -> list:
@@ -260,7 +262,7 @@ def cmd_make(args: argparse.Namespace) -> int:
     def finish(rc: int) -> int:
         if args.json:
             report["exit_code"] = rc
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+            print(json.dumps(report, indent=2))  # ASCII: a Windows pipe may not be UTF-8
         return rc
 
     paths = collect_inputs(args)
@@ -541,7 +543,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return args.func(args)
     except SystemExit as exc:
         if getattr(args, "json", False) and isinstance(exc.code, str):  # keep stdout one JSON object
-            print(json.dumps({"program": PROGRAM, "error": exc.code, "exit_code": 1}, indent=2, ensure_ascii=False))
+            print(json.dumps({"program": PROGRAM, "error": exc.code, "exit_code": 1}, indent=2))
             logging.getLogger(PROGRAM).error(exc.code)
             return 1
         raise

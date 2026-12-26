@@ -175,7 +175,8 @@ def test_lock_blocks_second_run(tmp_path):
         with pytest.raises(SystemExit):
             with cc.RunLock(tmp_path):
                 pass
-    assert not (tmp_path / ".run.lock").exists()
+    with cc.RunLock(tmp_path):  # it let go
+        pass
 
 
 def test_safe_name_and_versions(tmp_path):

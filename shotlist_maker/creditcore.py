@@ -75,7 +75,7 @@ def default_home() -> Path:
 
 def price_for(model: str) -> tuple[float, float, float, float]:
     """The listed price, also for a dated name like claude-opus-5-5-20260922. Never a guess."""
-    name = re.sub(r"-20\d{6}$", "", model or "")
+    name = model if model in PRICES else re.sub(r"-20\d{6}$", "", model or "")
     if name not in PRICES:
         raise PriceUnknown(
             f"No price is listed for the model {model!r}, so there is no way to keep its calls inside your caps. "
@@ -398,7 +398,10 @@ class UsageLog:
         if held:
             lines.append(f"  Still running, or ended without a known cost: up to ${held:.2f} (counts against the monthly cap)")
         total = _total(x["cost_usd"] for x in rows)
-        lines.append(f"  Total: ${total:.2f}" if total is not None else "  Total: DO NOT KNOW (too large to represent)")
+        if open_error is not None:
+            lines.append("  Total: DO NOT KNOW")
+        else:
+            lines.append(f"  Total: ${total:.2f}" if total is not None else "  Total: DO NOT KNOW (too large to represent)")
         if self.damaged:
             lines.append(f"  The real total may be higher: {len(self.damaged)} line(s) can't be read (the first is line "
                          f"{self.damaged[0]}). Paid runs are refused until that is put right.")
@@ -532,29 +535,34 @@ class Budget:
 # ---------------------------------------------------------------- run lock
 
 class RunLock:
-    """Stops two scheduled runs from working the same output folder at once."""
+    """Stops two scheduled runs from working the same output folder at once. The system holds the lock, not the
+    file's existence, so a closed window or a power cut lets go of it at once."""
 
-    def __init__(self, folder: Path, stale_hours: float = 6.0):
+    def __init__(self, folder: Path):
         self.path = Path(folder) / ".run.lock"
-        self.stale = stale_hours * 3600
-        self.held = False
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists() and time.time() - self.path.stat().st_mtime > self.stale:
-            self.path.unlink(missing_ok=True)
+        self.fh = open(self.path, "ab")
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            raise SystemExit(f"Another run is already working in {self.path.parent} (lock file {self.path.name}).")
-        with os.fdopen(fd, "w") as fh:
-            fh.write(str(os.getpid()))
-        self.held = True
+            if os.name == "nt":  # pragma: no cover
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.fh.close()
+            raise SystemExit(f"Another run is already working in {self.path.parent} (lock file {self.path.name}).") from None
         return self
 
     def __exit__(self, *exc):
-        if self.held:
-            self.path.unlink(missing_ok=True)
+        if os.name == "nt":  # pragma: no cover
+            import msvcrt
+            self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+        self.fh.close()  # the empty file stays; removing it could take it from the next run
 
 
 # ---------------------------------------------------------------- Claude call
@@ -638,7 +646,7 @@ def _keep(path: Path, kept: dict) -> None:
         part = path.with_name(path.name + ".part")
         part.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
         _patiently(lambda: os.replace(part, path))
-    except OSError as exc:  # the caller still gets the answer; only the safety copy is missing
+    except (OSError, ValueError) as exc:  # the caller still gets the answer; only the safety copy is missing
         log.error("Could not keep a copy of the paid answer: %s", exc)
 
 
@@ -670,7 +678,8 @@ def generate_json(
 
     keep: hold the answer until answer_saved(). Until then the same request gets it back for free, and a request
     that brings no usable answer is paid for MAX_TRIES times at most.
-    fresh: with keep, pay for a new answer whatever was kept or tried before.
+    fresh: with keep, try again however many tries it took before. An answer that was paid for but never saved is
+    still given back first: only a saved one is replaced by a new one.
     images: optional list of (media_type, base64_data) attached to the user message
     (vision input such as existing storyboard images).
     """
@@ -697,11 +706,11 @@ def generate_json(
 
     kept_path = _answer_path(usage_log, program, label)
     request = hashlib.sha256(json.dumps(kwargs, sort_keys=True).encode("utf-8", errors="replace")).hexdigest()
-    kept = _read_kept(kept_path, request) if keep and not fresh else {}
+    kept = _read_kept(kept_path, request) if keep else {}
     if "answer" in kept:
-        log.info("%s: using the answer already paid for. --force pays for a new one.", label)
+        log.info("%s: using the answer already paid for, which could not be saved last time.", label)
         return kept["answer"]
-    tries = kept.get("tries", 0)
+    tries = 0 if fresh else kept.get("tries", 0)
     if tries >= MAX_TRIES:
         raise ClaudeCallError(f"{label}: tried {tries} times without a usable answer, so it is not paid for again. "
                               f"Last problem: {kept.get('problem')} Change the request (for example --max-tokens), or use --force.")
@@ -711,8 +720,16 @@ def generate_json(
             _keep(kept_path, {"request": request, "tries": tries + 1, "problem": problem})
 
     started = time.time()
+    trouble = ""
     for turn in range(RETRIES + 1):
-        rid = budget.reserve(estimate, label, program)
+        try:
+            rid = budget.reserve(estimate, label, program)
+        except BudgetExceeded as exc:
+            if not trouble or isinstance(exc, LedgerUnreadable):
+                raise
+            # It was the API's trouble that used up the cap, so this is a failed try, not a normal stop at a cap.
+            failed(trouble)
+            raise ClaudeCallError(f"{label}: {trouble} No room is left under the cap to try again.") from exc
         try:
             with client.beta.messages.stream(**kwargs) as stream:
                 msg = stream.get_final_message()
@@ -727,6 +744,8 @@ def generate_json(
                     budget.hold(rid, estimate)
             except Exception as err:  # what was set aside just stays counted; the first problem is the one to report
                 log.error("%s", err)
+            if not free:
+                trouble = f"{type(exc).__name__}: {exc}."
             if not again or turn == RETRIES:
                 if not free and isinstance(exc, Exception):
                     failed(f"{type(exc).__name__}.")
@@ -783,7 +802,9 @@ def _answer_from(msg: Any, label: str, max_tokens: int) -> dict:
         raise ClaudeCallError(f"{label}: the answer hit the {max_tokens}-token limit before it finished.")
     text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
     try:
-        return json.loads(text)
+        answer = json.loads(text)
+        # Half an emoji ("\\ud83c") is valid JSON but can't be written to a file; it becomes a question mark.
+        return json.loads(json.dumps(answer, ensure_ascii=False).encode("utf-8", "replace"))
     except json.JSONDecodeError as exc:
         raise ClaudeCallError(f"{label}: Claude's answer was not valid JSON ({exc}).") from exc
 
@@ -816,7 +837,7 @@ def as_it_reads(document) -> None:
         parent.remove(holder)
         for child in reversed([c for c in holder if c.tag not in settings]):
             parent.insert(at, child)
-    for box in list(body.iter(qn("w:txbxContent"))):     # its paragraphs follow the one it is anchored in
+    for box in reversed(list(body.iter(qn("w:txbxContent")))):  # its paragraphs follow the one it is anchored in
         anchor = box.getparent()
         while anchor is not None and anchor.tag != qn("w:p"):
             anchor = anchor.getparent()
