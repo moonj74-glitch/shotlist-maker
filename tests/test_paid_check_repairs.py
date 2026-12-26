@@ -10,7 +10,7 @@ from shotlist_maker import creditcore as cc
 from tests.conftest import FakeClient, message
 
 
-@pytest.mark.parametrize("args", [("--dry-run",), ("--max-tokens", "0")])
+@pytest.mark.parametrize("args", [("--dry-run",), ("--duration", "♪")])
 def test_json_goes_through_an_old_windows_pipe(tmp_path, home, monkeypatch, args):
     song = tmp_path / "Łódź ♪.txt"
     song.write_text("words", "utf-8")
