@@ -43,6 +43,15 @@ def _shot_time(value) -> Optional[float]:
 def check_timing(data: dict, duration: Optional[float]) -> list[str]:
     """Plain-language warnings about gaps, overlaps and shots past the end of the song."""
     warnings: list[str] = []
+    small = Counter()
+
+    def boundary(delta, detail):
+        delta = round(delta, 9)
+        if abs(delta) >= 0.5:
+            warnings.append(detail)
+        elif delta:
+            small["gaps" if delta > 0 else "overlaps"] += 1
+
     prev_end: Optional[float] = None
     for i, shot in enumerate(all_shots(data)):
         start, end = _shot_time(shot.get("start")), _shot_time(shot.get("end"))
@@ -56,23 +65,26 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
             warnings.append(f"{label}: runs only {end - start:.1f}s; too short to cut (stills are 2-6s).")
         if prev_end is None:
             if i == 0 and start > 0:
-                warnings.append(f"{label}: is the first shot but starts at {shot['start']}; nothing covers the song before it.")
+                boundary(start, f"{label}: is the first shot but starts at {shot['start']}; nothing covers the song before it.")
         else:
             if start > prev_end:
-                warnings.append(f"{label}: gap of {start - prev_end:g}s before it.")
+                boundary(start - prev_end, f"{label}: gap of {start - prev_end:g}s before it.")
             elif start < prev_end:
-                warnings.append(f"{label}: overlaps the shot before by {prev_end - start:g}s.")
+                boundary(start - prev_end, f"{label}: overlaps the shot before by {prev_end - start:g}s.")
         if shot.get("kind") == "hero_motion" and end - start > 10.5:
             warnings.append(f"{label}: hero motion shot runs {end - start:.0f}s; generators make 5-10s clips.")
         prev_end = end
     if prev_end is None and not warnings:
         warnings.append("There are no shots in this list.")
     if duration and prev_end is not None:
+        last = fmt_time(prev_end, precise=True)
         if prev_end > duration:
-            warnings.append(f"The last shot ends at {fmt_time(prev_end)}, {prev_end - duration:g}s after the song ends.")
+            boundary(duration - prev_end, f"The last shot ends at {last}, {prev_end - duration:g}s after the song ends.")
         elif prev_end < duration:
-            warnings.append(f"The last shot ends at {fmt_time(prev_end)}; the song runs to {fmt_time(duration)}. "
-                            f"The last {duration - prev_end:g}s have no picture.")
+            boundary(duration - prev_end, f"The last shot ends at {last}; the song runs to {fmt_time(duration, precise=True)}. "
+                     f"The last {duration - prev_end:g}s have no picture.")
+    if small:
+        warnings.append(f"Timing differences under 0.5s: gaps: {small['gaps']}, overlaps: {small['overlaps']}.")
     return warnings
 
 
@@ -88,16 +100,26 @@ def check_content(data: dict, lyrics: Optional[str] = None, title: Optional[str]
     warnings: list[str] = []
     sections = data.get("sections", [])
     source = _words(lyrics if lyrics is not None else "\n".join(s.get("lyrics", "") for s in sections))
+    timed = []
     if lyrics:
         covered = " " + _words(" ".join(s.get("lyrics", "") for s in sections if s.get("shots"))) + " "
         for line in lyrics.splitlines():
             words = _words(line)
             if not words or re.fullmatch(r"\s*\[[^]]+\]\s*", line):
                 continue
-            if f" {words} " not in covered:
-                warnings.append(f'No section with shots includes this lyric line: "{line.strip()}".')
+            stamp = re.match(r"\s*\[(\d+:\d{1,2}(?:\.\d+)?)\]", line)
+            if stamp and (at := _shot_time(stamp.group(1))) is not None:
+                timed.append((at, f" {words} "))
+            before, match, after = covered.partition(f" {words} ")
+            if not match:
+                warnings.append(f'Lyric line missing or out of order in sections with shots: "{line.strip()}".')
             else:
-                covered = covered.replace(f" {words} ", " ", 1)  # count repeated lines separately
+                # A standalone check can supply just an excerpt. On creation we have the full song.
+                if title and before.strip() and not warnings:
+                    warnings.append("Section lyrics contain extra words or are out of order. Check against the song.")
+                covered = " " + after
+        if title and covered.strip() and not warnings:
+            warnings.append("Section lyrics contain extra words after the last lyric line.")
     if title and data.get("song_title") != title and (not source or warnings):
         warnings.insert(0, f'Possible wrong song: requested "{title}", got "{data.get("song_title")}". '
                            'Check the lyrics before making pictures.')
@@ -110,6 +132,13 @@ def check_content(data: dict, lyrics: Optional[str] = None, title: Optional[str]
                 warnings.append(f"{label}: lip-sync shot has no lyric line.")
             elif source and f" {line} " not in f" {source} ":
                 warnings.append(f"{label}: lip-sync line \"{shot['lyric_line']}\" is not word for word in the lyrics.")
+            elif timed:
+                start, end = _shot_time(shot.get("start")), _shot_time(shot.get("end"))
+                matches = [i for i, (_, words) in enumerate(timed) if f" {line} " in words]
+                if matches and start is not None and end is not None and not any(
+                    timed[i][0] < end and (i + 1 == len(timed) or timed[i + 1][0] > start) for i in matches
+                ):
+                    warnings.append(f"{label}: lip-sync line is sung at a different time in the timed lyrics.")
         if kind in ("still", "still_with_moves", "title_card") and not (shot.get("image_prompt") or "").strip():
             warnings.append(f"{label}: has no image prompt, so no picture can be made for it.")
         if kind == "hero_motion":

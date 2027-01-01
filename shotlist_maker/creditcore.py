@@ -238,8 +238,14 @@ def _check_time(row: dict) -> None:
 
 def _parse(text: str) -> Any:
     """JSON, or ValueError. Text nested thousands deep makes the parser give up with a different error."""
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate ledger field")
+        return fields
+
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=unique)
     except RecursionError:
         raise ValueError("nested too deeply to read") from None
 
@@ -496,8 +502,10 @@ class Budget:
                 f"could cost up to ${estimate:.2f}, over the monthly cap of ${self.monthly_cap:.2f}."
             )
 
-    def reserve(self, estimate: float, label: str, program: str) -> str:
+    def reserve(self, estimate: float, label: str, program: str, *, attempt_stop: str = "") -> str:
         """Check the caps and set the money aside in one step, so two programs can't both use the last of it."""
+        if attempt_stop:
+            raise ClaudeCallError(attempt_stop)
         with self.usage_log.locked():
             self.check(estimate, label)
             data = self.usage_log.reservations()
@@ -568,7 +576,7 @@ class RunLock:
 
 # ---------------------------------------------------------------- Claude call
 
-class ClaudeCallError(Exception):
+class ClaudeCallError(RuntimeError):
     pass
 
 
@@ -730,31 +738,39 @@ def generate_json(
         log.info("%s: using the answer already paid for, which could not be saved last time.", label)
         return kept["answer"]
     tries = 0 if fresh else kept.get("tries", 0)
-    if tries >= MAX_TRIES:
-        raise ClaudeCallError(f"{label}: tried {tries} times without a usable answer, so it is not paid for again. "
-                              f"Last problem: {kept.get('problem')} Change the request (for example --max-tokens), or use --force.")
 
     def failed(problem: str) -> None:
+        nonlocal tries
+        tries += 1
         if keep:
-            _keep(kept_path, {"request": request, "tries": tries + 1, "problem": problem})
+            _keep(kept_path, {"request": request, "tries": tries, "problem": problem})
 
     started = time.time()
     trouble = ""
+    close_error = None
     for turn in range(RETRIES + 1):
         try:
-            rid = budget.reserve(estimate, label, program)
+            stop = ""
+            if tries >= MAX_TRIES:
+                history = " ".join(filter(None, (kept.get("problem"), trouble)))
+                stop = (f"{label}: tried {tries} times without a usable answer, so it is not paid for again. "
+                        f"{history} Change the request (for example --max-tokens), or use --force.")
+            rid = budget.reserve(estimate, label, program, attempt_stop=stop)
         except BudgetExceeded as exc:
-            if trouble:
-                failed(trouble)
             if not trouble or isinstance(exc, LedgerUnreadable):
                 raise
             # It was the API's trouble that used up the cap, so this is a failed try, not a normal stop at a cap.
             raise ClaudeCallError(f"{label}: {trouble} No room is left under the cap to try again.") from exc
+        msg = None
         try:
             with client.beta.messages.stream(**kwargs) as stream:
                 msg = stream.get_final_message()
             break
         except BaseException as exc:  # also Ctrl+C: the call may already be under way
+            if msg is not None:
+                log.warning("%s: stream close failed after the complete reply: %s", label, exc)
+                close_error = exc
+                break
             free, again = _outcome(exc) if isinstance(exc, Exception) else (False, False)
             try:
                 if free:
@@ -766,10 +782,13 @@ def generate_json(
                 log.error("%s", err)
             if not free:
                 trouble = f"{type(exc).__name__}: {exc}."
+                failed(trouble)
             if not again or turn == RETRIES:
-                if trouble and isinstance(exc, Exception):  # an earlier turn may have been charged
-                    failed(trouble)
+                if keep and free and trouble:
+                    _keep(kept_path, {"request": request, "tries": tries, "problem": f"{trouble} Last retry: {exc}"})
                 raise
+            if tries >= MAX_TRIES:
+                continue
             log.info("%s: trying again (%s)", label, exc)
             time.sleep(min(60, 2 ** turn))
 
@@ -829,6 +848,8 @@ def generate_json(
                   label, cost, estimate, exc)
     log.info("%s: %s, $%.4f (run total $%.2f)", label, served_by, cost, budget.spent_this_run)
 
+    if close_error is not None and not isinstance(close_error, Exception):
+        raise close_error  # honor Ctrl+C after recovery and billing are safe
     if problem is not None:
         raise problem
     return answer
@@ -961,9 +982,12 @@ def next_version_path(folder: Path, stem: str, ext: str) -> Path:
     return p
 
 
-def fmt_time(seconds: Optional[float]) -> str:
+def fmt_time(seconds: Optional[float], *, precise: bool = False) -> str:
     if seconds is None:
         return "unknown"
+    if precise:
+        minutes, rest = divmod(round(seconds, 9), 60)
+        return f"{int(minutes)}:{rest:012.9f}".rstrip("0").rstrip(".")
     s = int(round(seconds))
     return f"{s // 60}:{s % 60:02d}"
 

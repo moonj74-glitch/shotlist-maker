@@ -220,7 +220,8 @@ def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[li
         "title": song["title"],
         "made": _dt.date.today().isoformat(),
         "model": model,
-        "duration_text": song["duration"] or "estimated (no audio given)",
+        "duration_text": (cc.fmt_time(song["duration_seconds"], precise=True) if song.get("duration_seconds")
+                          else song["duration"] or "estimated (no audio given)"),
     }
     warnings = check_timing(data, song.get("duration_seconds")) + check_content(data, song.get("lyrics"), song["title"])
     _write_new(json_path, json.dumps({"meta": meta, "warnings": warnings, "shot_list": data}, indent=2, ensure_ascii=False))
@@ -490,10 +491,13 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_export(args: argparse.Namespace) -> int:
     """Write the prompt spreadsheet for a saved shot list (e.g. one made before it existed). No API use;
     never overwrites (a second export gets ' v2')."""
-    path, _, data = _load_saved(args.json_file)
+    path, payload, data = _load_saved(args.json_file)
     out = cc.next_version_path(path.parent, path.stem + " - Prompts", ".csv")
     to_prompt_csv(data, out)
     warnings = check_content(data)
+    for warning in payload.get("warnings") or []:
+        if warning not in warnings:
+            warnings.append(warning)
     if args.json:
         print(json.dumps({"file": str(out), "shots": len(all_shots(data)), "warnings": warnings}, indent=2))
     else:
