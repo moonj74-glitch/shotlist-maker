@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -160,8 +161,21 @@ def collect_inputs(args: argparse.Namespace) -> list[Path]:
 def already_done(out_dir: Path, title: str) -> bool:
     folder = out_dir / cc.safe_name(title)
     start = f"{cc.safe_name(title)} - Shot List".casefold()  # compared as text: a title may hold [ ]
-    return folder.is_dir() and any(p.suffix.lower() == ".json" and p.name.casefold().startswith(start)
-                                   for p in folder.iterdir())
+    if not folder.is_dir():
+        return False
+    for path in folder.iterdir():
+        if not re.fullmatch(re.escape(start) + r"(?: v\d+)?\.json", path.name.casefold()):
+            continue
+        try:
+            _, payload, data = _load_saved(str(path))
+        except (OSError, ValueError, SystemExit):
+            log.warning("%s is unreadable or incomplete; not counting it as finished.", path)
+            continue
+        meta = payload.get("meta")
+        saved_title = (meta.get("title") if isinstance(meta, dict) else None) or data.get("song_title")
+        if all_shots(data) and (not saved_title or saved_title == title):
+            return True
+    return False
 
 
 def _next_base(folder: Path, stem: str) -> Path:
@@ -177,11 +191,20 @@ def _next_base(folder: Path, stem: str) -> Path:
 
 def _write_new(path: Path, text: str) -> None:
     """Write all of a new file or none of it, never over an existing one."""
-    part = path.with_name(path.name + ".part")
-    part.write_text(text, encoding="utf-8")
-    if path.exists():
-        raise FileExistsError(f"{path} already exists")
-    os.replace(part, path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as fh:
+        part = Path(fh.name)
+    try:
+        with part.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Both operations fail if another writer claimed the name while we were writing.
+        if os.name == "nt":
+            part.rename(path)
+        else:
+            os.link(part, path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[list[Path], list[str], list[str]]:
@@ -199,7 +222,7 @@ def write_outputs(data: dict, song: dict, out_dir: Path, model: str) -> tuple[li
         "model": model,
         "duration_text": song["duration"] or "estimated (no audio given)",
     }
-    warnings = check_timing(data, song.get("duration_seconds")) + check_content(data, song.get("lyrics"))
+    warnings = check_timing(data, song.get("duration_seconds")) + check_content(data, song.get("lyrics"), song["title"])
     _write_new(json_path, json.dumps({"meta": meta, "warnings": warnings, "shot_list": data}, indent=2, ensure_ascii=False))
     written, problems = [json_path], []
     for tail, write in (
@@ -390,6 +413,8 @@ def cmd_make(args: argparse.Namespace) -> int:
                 failures += 1
                 break
             cc.answer_saved(usage_log, PROGRAM, s["title"])
+            for warning in warnings:
+                log.warning("%s: %s", s["title"], warning)
             for p in paths_written:
                 log.info("Wrote %s", p)
             for problem in problems:
@@ -468,9 +493,12 @@ def cmd_export(args: argparse.Namespace) -> int:
     path, _, data = _load_saved(args.json_file)
     out = cc.next_version_path(path.parent, path.stem + " - Prompts", ".csv")
     to_prompt_csv(data, out)
+    warnings = check_content(data)
     if args.json:
-        print(json.dumps({"file": str(out), "shots": len(all_shots(data))}, indent=2))
+        print(json.dumps({"file": str(out), "shots": len(all_shots(data)), "warnings": warnings}, indent=2))
     else:
+        for warning in warnings:
+            print(f"WARNING: {warning}")
         print(f"Wrote {out}")
     return 0
 

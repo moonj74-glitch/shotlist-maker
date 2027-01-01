@@ -265,6 +265,7 @@ class UsageLog:
         self.reserved_path = self.path.with_name(self.path.name + ".reserved.json")
         self.damaged: list[int] = []  # line numbers that couldn't be read, from the last look
         self._warned = 0
+        self.pending_answers: dict[tuple[str, str], Path] = {}
 
     def locked(self):
         return _locked(self.path)
@@ -317,7 +318,7 @@ class UsageLog:
         if not math.isfinite(total):  # inf would be invalid JSON and a lie; refuse instead
             raise LedgerUnreadable(f"{self.reserved_path} holds more than can be represented as a total, "
                                    "so this month's spend can't be checked")
-        return round(total, 6)
+        return total
 
     def records(self) -> list[dict]:
         """Each call once, with cost_usd as the amount that counts against the cap (see _charge). Lines that can't be
@@ -367,7 +368,7 @@ class UsageLog:
         if not math.isfinite(total):  # inf would be invalid JSON and a lie; refuse instead
             raise LedgerUnreadable(f"{self.path} holds more than can be represented as a total, "
                                    "so this month's spend can't be checked")
-        return round(total, 6)
+        return total
 
     def summary(self, month: Optional[str] = None) -> str:
         """Human report: an unreadable log or an unrepresentable total is shown as DO NOT KNOW, never a crash or $inf."""
@@ -635,16 +636,20 @@ def _read_kept(path: Path, request: str) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        log.warning("Could not read the kept answer %s: %s", path, exc)
-        return {}
-    return kept if isinstance(kept, dict) and kept.get("request") == request else {}
+        raise ClaudeCallError(f"Cannot read {path}; check the paid answer before paying again: {exc}") from exc
+    if not isinstance(kept, dict) or not kept.get("request") or not ("answer" in kept or "tries" in kept):
+        raise ClaudeCallError(f"Check the incomplete paid answer in {path} before paying again.")
+    return kept if kept["request"] == request else {}
 
 
 def _keep(path: Path, kept: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_name(path.name + ".part")
-        part.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+        part = path.with_suffix(f".{uuid.uuid4().hex}.part")
+        with part.open("x", encoding="utf-8") as fh:
+            json.dump(kept, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         _patiently(lambda: os.replace(part, path))
     except (OSError, ValueError) as exc:  # the caller still gets the answer; only the safety copy is missing
         log.error("Could not keep a copy of the paid answer: %s", exc)
@@ -653,7 +658,16 @@ def _keep(path: Path, kept: dict) -> None:
 def answer_saved(usage_log: UsageLog, program: str, label: str) -> None:
     """Call once the answer is safely in the caller's own file."""
     try:
-        _answer_path(usage_log, program, label).unlink(missing_ok=True)
+        path = usage_log.pending_answers.pop((program, label), None)
+        if path is None:  # older callers may reopen the ledger before acknowledging
+            old = _answer_path(usage_log, program, label)
+            matches = list(old.parent.glob(f"{old.stem}.*.json"))
+            if old.exists():
+                matches.append(old)
+            if len(matches) != 1:
+                return  # never guess which version was saved
+            path = matches[0]
+        path.unlink(missing_ok=True)
     except OSError as exc:
         log.warning("Could not remove the kept answer for %s: %s", label, exc)
 
@@ -704,9 +718,14 @@ def generate_json(
         kwargs["betas"] = [FALLBACK_BETA]
         kwargs["fallbacks"] = [{"model": m, "max_tokens": max_tokens} for m in others]
 
-    kept_path = _answer_path(usage_log, program, label)
     request = hashlib.sha256(json.dumps(kwargs, sort_keys=True).encode("utf-8", errors="replace")).hexdigest()
+    old = _answer_path(usage_log, program, label)
+    kept_path = old.with_suffix(f".{request}.json")
     kept = _read_kept(kept_path, request) if keep else {}
+    if keep:
+        if not kept and (legacy := _read_kept(old, request)):
+            kept_path, kept = old, legacy
+        usage_log.pending_answers[program, label] = kept_path
     if "answer" in kept:
         log.info("%s: using the answer already paid for, which could not be saved last time.", label)
         return kept["answer"]
@@ -754,16 +773,41 @@ def generate_json(
             log.info("%s: trying again (%s)", label, exc)
             time.sleep(min(60, 2 ** turn))
 
+    # Keep the reply before touching billing files. Bad answers still need settling.
+    problem = None
+    try:
+        answer = _answer_from(msg, label, max_tokens)
+    except ClaudeCallError as exc:
+        problem = exc
+        failed(str(exc))
+    else:
+        if keep:
+            _keep(kept_path, {"request": request, "answer": answer})
+
     served_by = getattr(msg, "model", None) or settings.model
-    usage = msg.usage
+    usage = getattr(msg, "usage", None)
+    tokens = getattr(usage, "iterations", None) or [usage]
     note = {}
     try:
+        for part in tokens:
+            for field in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+                value = getattr(part, field, 0 if field.startswith("cache_") else None)
+                if value is None and field.startswith("cache_"):
+                    continue  # optional counters are null when caching wasn't used
+                if type(value) is not int or value < 0:
+                    raise ValueError("missing or invalid token count")
         cost = cost_from_usage(served_by, usage)
+        if not math.isfinite(cost) or cost <= 0:
+            raise ValueError("no usable cost")
+    except (ValueError, OverflowError):
+        cost, note = estimate, {"usage_unknown": True}
+        tokens = []
+        budget.stopped = "the last call returned incomplete billing details."
+        log.warning("%s: %s Counting the full $%.6f reserve.", label, budget.stopped, estimate)
     except PriceUnknown:  # answered by a model nobody named: count the most that was set aside
         cost, note = estimate, {"price_unknown": True}
         budget.stopped = f"the last call was answered by {served_by}, which has no listed price."
         log.error("%s was answered by %s, which has no listed price. Up to $%.2f is counted for it.", label, served_by, estimate)
-    tokens = getattr(usage, "iterations", None) or [usage]
     count = lambda name: sum(int(getattr(t, name, 0) or 0) for t in tokens)  # noqa: E731
     try:
         budget.settle(rid, cost, {
@@ -776,7 +820,7 @@ def generate_json(
             "output_tokens": count("output_tokens"),
             "cache_write_tokens": count("cache_creation_input_tokens"),
             "cache_read_tokens": count("cache_read_input_tokens"),
-            "cost_usd": round(cost, 6),
+            "cost_usd": cost,
             "seconds": round(time.time() - started, 1),
             **note,
         })
@@ -785,13 +829,8 @@ def generate_json(
                   label, cost, estimate, exc)
     log.info("%s: %s, $%.4f (run total $%.2f)", label, served_by, cost, budget.spent_this_run)
 
-    try:
-        answer = _answer_from(msg, label, max_tokens)
-    except ClaudeCallError as exc:
-        failed(str(exc))
-        raise
-    if keep:
-        _keep(kept_path, {"request": request, "answer": answer})
+    if problem is not None:
+        raise problem
     return answer
 
 

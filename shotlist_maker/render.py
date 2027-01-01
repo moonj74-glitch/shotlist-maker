@@ -55,23 +55,24 @@ def check_timing(data: dict, duration: Optional[float]) -> list[str]:
         elif end - start < 1.0:
             warnings.append(f"{label}: runs only {end - start:.1f}s; too short to cut (stills are 2-6s).")
         if prev_end is None:
-            if i == 0 and start > 0.5:
+            if i == 0 and start > 0:
                 warnings.append(f"{label}: is the first shot but starts at {shot['start']}; nothing covers the song before it.")
         else:
-            if start > prev_end + 0.5:
-                warnings.append(f"{label}: gap of {start - prev_end:.0f}s before it.")
-            elif start < prev_end - 0.5:
-                warnings.append(f"{label}: overlaps the shot before by {prev_end - start:.0f}s.")
+            if start > prev_end:
+                warnings.append(f"{label}: gap of {start - prev_end:g}s before it.")
+            elif start < prev_end:
+                warnings.append(f"{label}: overlaps the shot before by {prev_end - start:g}s.")
         if shot.get("kind") == "hero_motion" and end - start > 10.5:
             warnings.append(f"{label}: hero motion shot runs {end - start:.0f}s; generators make 5-10s clips.")
         prev_end = end
     if prev_end is None and not warnings:
         warnings.append("There are no shots in this list.")
     if duration and prev_end is not None:
-        if prev_end > duration + 1:
-            warnings.append(f"The last shot ends at {fmt_time(prev_end)}, after the song ends ({fmt_time(duration)}).")
-        elif prev_end < duration - 3:
-            warnings.append(f"The last shot ends at {fmt_time(prev_end)}; the song runs to {fmt_time(duration)}.")
+        if prev_end > duration:
+            warnings.append(f"The last shot ends at {fmt_time(prev_end)}, {prev_end - duration:g}s after the song ends.")
+        elif prev_end < duration:
+            warnings.append(f"The last shot ends at {fmt_time(prev_end)}; the song runs to {fmt_time(duration)}. "
+                            f"The last {duration - prev_end:g}s have no picture.")
     return warnings
 
 
@@ -80,12 +81,26 @@ def _words(text: str) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", re.sub(r"\[\d+:\d{1,2}(?:[.:]\d+)?\]", " ", text or "").lower()).split())
 
 
-def check_content(data: dict, lyrics: Optional[str] = None) -> list[str]:
+def check_content(data: dict, lyrics: Optional[str] = None, title: Optional[str] = None) -> list[str]:
     """Warnings an editor would hit when generating: lip-sync lines that aren't the real lyric,
     hero shots missing a frame or motion, and shot numbers that skip or repeat.
     lyrics defaults to the sections' own lyrics (all a saved JSON has)."""
     warnings: list[str] = []
-    source = _words(lyrics if lyrics is not None else "\n".join(s.get("lyrics", "") for s in data.get("sections", [])))
+    sections = data.get("sections", [])
+    source = _words(lyrics if lyrics is not None else "\n".join(s.get("lyrics", "") for s in sections))
+    if lyrics:
+        covered = " " + _words(" ".join(s.get("lyrics", "") for s in sections if s.get("shots"))) + " "
+        for line in lyrics.splitlines():
+            words = _words(line)
+            if not words or re.fullmatch(r"\s*\[[^]]+\]\s*", line):
+                continue
+            if f" {words} " not in covered:
+                warnings.append(f'No section with shots includes this lyric line: "{line.strip()}".')
+            else:
+                covered = covered.replace(f" {words} ", " ", 1)  # count repeated lines separately
+    if title and data.get("song_title") != title and (not source or warnings):
+        warnings.insert(0, f'Possible wrong song: requested "{title}", got "{data.get("song_title")}". '
+                           'Check the lyrics before making pictures.')
     shots = all_shots(data)
     for shot in shots:
         label, kind = f"Shot {shot.get('shot')}", shot.get("kind")
@@ -180,10 +195,14 @@ def to_prompt_csv(data: dict, path: Path) -> None:
     with open(path, "x", newline="", encoding="utf-8-sig") as fh:
         w = csv.DictWriter(fh, fieldnames=PROMPT_COLUMNS)
         w.writeheader()
+        seen = Counter()
         for sec in data.get("sections", []):
             for s in sec.get("shots", []):
                 start, end = parse_time(s.get("start")), parse_time(s.get("end"))
                 tag = f"S{int(s['shot']):03d}" if str(s.get("shot", "")).isdigit() else f"S{s.get('shot')}"
+                seen[tag] += 1
+                if seen[tag] > 1:
+                    tag += f"-duplicate-{seen[tag]}"
                 kind = s.get("kind", "")
                 row = {
                     "shot": s.get("shot"), "start": s.get("start"), "end": s.get("end"),
@@ -305,4 +324,5 @@ def to_docx(data: dict, meta: dict, warnings: list[str], path: Path) -> None:
             doc.add_heading(heading, 1)
             for item in items:
                 doc.add_paragraph(item, style="List Bullet")
-    doc.save(str(path))
+    with path.open("xb") as fh:
+        doc.save(fh)
