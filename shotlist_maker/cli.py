@@ -278,7 +278,10 @@ def cmd_make(args: argparse.Namespace) -> int:
     pipeline_text = DEFAULT_PIPELINE
     pipeline_file = args.pipeline_file or cfg.get("pipeline_file")
     if pipeline_file:
-        pipeline_text = cc.read_text_any(Path(pipeline_file))
+        try:
+            pipeline_text = cc.read_text_any(Path(pipeline_file))
+        except ValueError as exc:
+            raise SystemExit(str(exc))
     system = SYSTEM_PROMPT.format(pipeline=pipeline_text)
 
     report: dict = {"program": PROGRAM, "dry_run": bool(args.dry_run), "model": model, "songs": []}
@@ -378,6 +381,7 @@ def cmd_make(args: argparse.Namespace) -> int:
                     client, settings=settings, budget=budget, usage_log=usage_log, program=PROGRAM,
                     label=s["title"], system=system, user=user, schema=SCHEMA, max_tokens=args.max_tokens,
                     images=imgs or None, keep=True, fresh=args.force,
+                    unusable=lambda d: None if all_shots(d) else "the answer came back without a single shot.",
                 )
             except cc.BudgetExceeded as exc:
                 log.warning("%s", exc)
@@ -449,6 +453,8 @@ def _load_saved(json_file: str) -> tuple[Path, dict, dict]:
         payload = json.loads(cc.read_text_any(path))
     except json.JSONDecodeError as exc:
         raise SystemExit(f"{path.name} has a typo or is cut short near line {exc.lineno}: {exc.msg}")
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     data = payload.get("shot_list", payload) if isinstance(payload, dict) else payload
     problem = shape_problem(data)
     if problem:

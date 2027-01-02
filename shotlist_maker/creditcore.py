@@ -22,7 +22,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 try:  # Python 3.11+
     import tomllib
@@ -695,6 +695,7 @@ def generate_json(
     images: Optional[list] = None,
     keep: bool = False,
     fresh: bool = False,
+    unusable: Optional[Callable[[dict], Optional[str]]] = None,
 ) -> dict:
     """One structured-output call. Sets aside the most it could cost first, logs the real cost after.
 
@@ -702,6 +703,7 @@ def generate_json(
     that brings no usable answer is paid for MAX_TRIES times at most.
     fresh: with keep, try again however many tries it took before. An answer that was paid for but never saved is
     still given back first: only a saved one is replaced by a new one.
+    unusable: says why a complete answer is of no use, or None. Such an answer counts as a try without a usable answer.
     images: optional list of (media_type, base64_data) attached to the user message
     (vision input such as existing storyboard images).
     """
@@ -796,6 +798,8 @@ def generate_json(
     problem = None
     try:
         answer = _answer_from(msg, label, max_tokens)
+        if unusable and (why := unusable(answer)):
+            raise ClaudeCallError(f"{label}: {why}")
     except ClaudeCallError as exc:
         problem = exc
         failed(str(exc))
@@ -937,18 +941,27 @@ def word_text(path: Path) -> str:
 
 
 def read_text_any(path: Path) -> str:
+    """ValueError for a file that is no text, so that nonsense is never sent or paid for."""
     path = Path(path)
     if path.suffix.lower() == ".docx":
         return word_text(path)
     raw = path.read_bytes()
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):  # Notepad's "Unicode"
         return raw.decode("utf-16", errors="replace").strip()
-    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+    encodings = ("utf-8-sig", "cp1252", "latin-1")
+    # UTF-16 without its mark: every second byte of ordinary text is zero. No readable text in another form has zero bytes.
+    first, second = raw[::2].count(0), raw[1::2].count(0)
+    if len(raw) % 2 == 0 and max(first, second) > len(raw) / 4 and max(first, second) > 10 * min(first, second):
+        encodings = ("utf-16-le" if second > first else "utf-16-be",)
+    for enc in encodings:
         try:
-            return raw.decode(enc).strip()
+            text = raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace").strip()  # pragma: no cover
+        if "\0" in text or (enc.startswith("utf-16") and re.search(r"[\x01-\x08\x0e-\x1f]", text)):
+            break
+        return text.strip()
+    raise ValueError(f"{path.name} is not a text file this program can read. Save it again as UTF-8 text.")
 
 
 def audio_duration_seconds(path: Path) -> Optional[float]:
